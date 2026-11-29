@@ -1494,7 +1494,7 @@ mod song_snapshot_tests {
     #[test]
     fn placement_steps_come_from_the_pattern_not_a_manual_length() {
         let mut project = ProjectFile::default();
-        project.patterns.items.push(Pattern { id: 2, name: "B".to_string(), length_beats: 4.0 });
+        project.patterns.items.push(Pattern { id: 2, name: "B".to_string(), length_beats: 4.0, color: 0 });
         project.placements.items.push(Placement { id: 1, pattern_id: 2, track_id: 0, start_beat: 4.0, sample_path: String::new(), length_beats: 0.0 });
 
         let snapshot = build_song_snapshot(&project, &HashMap::new());
@@ -1526,7 +1526,7 @@ mod song_snapshot_tests {
         // same shape `ChannelRack::sync_pattern_length` leaves behind),
         // but its one note only reaches bar 2 — the placement should
         // only occupy 2 bars (32 steps), not the padded 3 (48).
-        project.patterns.items.push(Pattern { id: 2, name: "B".to_string(), length_beats: 12.0 });
+        project.patterns.items.push(Pattern { id: 2, name: "B".to_string(), length_beats: 12.0, color: 0 });
         project.content.items.push(PatternContentEntry {
             pattern_id: 2,
             channel_id: 1,

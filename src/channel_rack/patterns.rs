@@ -5,6 +5,7 @@
 
 use gpui::Context;
 
+use crate::color_utils::hsl_to_rgb_u32;
 use crate::project::{self, Channel, Pattern, Placement};
 
 use super::{ChannelRack, ChannelRackEvent};
@@ -100,8 +101,91 @@ impl ChannelRack {
     pub fn add_pattern(&mut self, cx: &mut Context<Self>) {
         let id = self.next_pattern_id;
         self.next_pattern_id += 1;
-        self.project.patterns.items.push(Pattern { id, name: format!("Pattern {id}"), length_beats: 4.0 });
+        self.project.patterns.items.push(Pattern {
+            id,
+            name: format!("Pattern {id}"),
+            length_beats: 4.0,
+            color: 0,
+        });
         self.project.selected_pattern_id = id;
+        self.push_snapshot();
+        self.save();
+        cx.notify();
+    }
+
+    /// The Playlist patterns panel's "Rename pattern" — ports
+    /// `PatternCard.svelte`'s inline-rename commit (an empty name is
+    /// ignored, same as `set_pattern_name` there).
+    pub fn rename_pattern(&mut self, pattern_id: u32, name: String, cx: &mut Context<Self>) {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        if let Some(p) = self.project.patterns.items.iter_mut().find(|p| p.id == pattern_id) {
+            p.name = name;
+        }
+        self.save();
+        cx.notify();
+    }
+
+    /// "Recolor randomly" — ports `randomColorfulHex()` the same
+    /// deterministic-hue-walk way `recolor_randomly` (row.rs) already
+    /// does for channels, sharing its `recolor_seed` counter rather than
+    /// keeping a second one just for patterns.
+    pub fn recolor_pattern_randomly(&mut self, pattern_id: u32, cx: &mut Context<Self>) {
+        self.recolor_seed = self.recolor_seed.wrapping_add(1);
+        const GOLDEN_RATIO_CONJUGATE: f32 = 0.618_034;
+        let hue = ((pattern_id as f32 + self.recolor_seed as f32 * 7.0) * GOLDEN_RATIO_CONJUGATE).fract();
+        let rgb = hsl_to_rgb_u32(hue, 0.56, 0.52);
+        if let Some(p) = self.project.patterns.items.iter_mut().find(|p| p.id == pattern_id) {
+            p.color = rgb;
+        }
+        self.save();
+        cx.notify();
+    }
+
+    /// The Playlist patterns panel's "Delete pattern" — ports
+    /// `patternActions.deletePatterns`/`patternStore.removePatterns`
+    /// (singular here since the panel only ever deletes one card at a
+    /// time): drops the pattern's own per-channel content, hands the
+    /// selected pattern off to its nearest surviving neighbor (next in
+    /// the list, else the previous one) if it was the one deleted, and —
+    /// since the rest of the app always needs an active pattern — leaves
+    /// a fresh blank one behind if this was the last pattern standing.
+    /// Placements referencing this pattern are the caller's job (the
+    /// Playlist owns its own placement buffer), same split the original
+    /// draws between `patternActions` and `placementStore`.
+    pub fn delete_pattern(&mut self, pattern_id: u32, cx: &mut Context<Self>) {
+        self.project.content.items.retain(|e| e.pattern_id != pattern_id);
+
+        if self.project.selected_pattern_id == pattern_id {
+            if let Some(idx) = self.project.patterns.items.iter().position(|p| p.id == pattern_id) {
+                let next = self
+                    .project
+                    .patterns
+                    .items
+                    .get(idx + 1)
+                    .or_else(|| idx.checked_sub(1).and_then(|i| self.project.patterns.items.get(i)));
+                if let Some(next) = next {
+                    self.project.selected_pattern_id = next.id;
+                }
+            }
+        }
+
+        self.project.patterns.items.retain(|p| p.id != pattern_id);
+
+        if self.project.patterns.items.is_empty() {
+            let id = self.next_pattern_id;
+            self.next_pattern_id += 1;
+            self.project.patterns.items.push(Pattern {
+                id,
+                name: format!("Pattern {id}"),
+                length_beats: 4.0,
+                color: 0,
+            });
+            self.project.selected_pattern_id = id;
+        }
+
         self.push_snapshot();
         self.save();
         cx.notify();

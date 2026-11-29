@@ -9,8 +9,11 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Instant;
 
+use gpui::component::input::{Input, InputEvent, InputState};
+use gpui::component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui::component::scroll::ScrollableElement;
 use gpui::{
-    Context, Entity, Hsla, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    App, ClickEvent, Context, Entity, Focusable, Hsla, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement, Pixels, Point, Render, ScrollEvent, Styled, Window, canvas, div, point,
     prelude::*, px, quad, rgb, size,
 };
@@ -20,6 +23,13 @@ use crate::channel_rack::ChannelRack;
 use crate::file_browser::SampleDragPayload;
 use crate::project::{Note, Pattern, Placement};
 use crate::theme;
+
+/// A pattern's displayed color: its own stored override if it has one
+/// (set via the patterns panel's "Recolor randomly"), else the same
+/// deterministic per-id hash `theme::pattern_color` always fell back to.
+fn pattern_display_color(pattern_id: u32, color: u32) -> Hsla {
+    if color != 0 { rgb(color).into() } else { theme::pattern_color(pattern_id) }
+}
 
 /// A block's title text: a clip's own sample filename, or the referenced
 /// pattern's name. Shared by the live block layer and the dying-block
@@ -51,6 +61,11 @@ const BAR_COUNT: u32 = 64;
 const BEAT_W: f32 = 20.0;
 const ROW_H: f32 = 40.0;
 const TRACK_PANEL_W: f32 = 76.0;
+/// The side patterns panel — ports `PatternsPanel.svelte`'s own
+/// `--patterns-w` (168px there; narrower here to match this app's
+/// smaller default window chrome).
+const PATTERNS_PANEL_W: f32 = 140.0;
+const PATTERN_CARD_H: f32 = 28.0;
 /// The timebar above the grid, numbering each bar.
 const RULER_H: f32 = 20.0;
 /// How many bars share one alternating background color.
@@ -91,11 +106,22 @@ pub struct Playlist {
     /// identical fix for the bug this caused (scroll stopping short of
     /// the real content end).
     grid_size: Rc<Cell<gpui::Size<Pixels>>>,
+    /// The patterns panel's own inline-rename state — a separate
+    /// `InputState` from `ChannelRack::rename_input` since a pattern
+    /// card's name field lives in this view, not the Channel Rack's.
+    renaming_pattern_id: Option<u32>,
+    rename_input: Entity<InputState>,
 }
 
 impl Playlist {
-    pub fn new(channel_rack: Entity<ChannelRack>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(channel_rack: Entity<ChannelRack>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let placements = channel_rack.read(cx).placements().to_vec();
+        let rename_input = cx.new(|cx| InputState::new(window, cx));
+        cx.subscribe(&rename_input, |this: &mut Self, _input, event: &InputEvent, cx| match event {
+            InputEvent::PressEnter { .. } | InputEvent::Blur => this.commit_pattern_rename(cx),
+            _ => {}
+        })
+        .detach();
         Self {
             channel_rack,
             placements,
@@ -105,6 +131,8 @@ impl Playlist {
             dying: Vec::new(),
             grid_origin: Rc::new(Cell::new(point(px(0.0), px(0.0)))),
             grid_size: Rc::new(Cell::new(size(px(0.0), px(0.0)))),
+            renaming_pattern_id: None,
+            rename_input,
         }
     }
 
@@ -323,6 +351,52 @@ impl Playlist {
         let placements = self.placements.clone();
         self.channel_rack.update(cx, |rack, cx| rack.update_placements(placements, cx));
     }
+
+    /// Patterns panel: double-click (or the context menu's "Rename
+    /// pattern") starts an inline rename, same shape as
+    /// `ChannelRack::start_rename`/`row.rs`'s sample-box rename.
+    fn start_pattern_rename(&mut self, pattern_id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.channel_rack.read(cx).patterns().iter().find(|p| p.id == pattern_id).map(|p| p.name.clone()) else {
+            return;
+        };
+        self.rename_input.update(cx, |s, cx| s.set_value(name, window, cx));
+        self.renaming_pattern_id = Some(pattern_id);
+        self.rename_input.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// Enter or losing focus commits; an emptied name is ignored (ports
+    /// `PatternCard.svelte`'s own "an empty name is ignored" rule).
+    fn commit_pattern_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.renaming_pattern_id.take() else { return };
+        let value = self.rename_input.read(cx).value().trim().to_string();
+        self.channel_rack.update(cx, |rack, cx| rack.rename_pattern(id, value, cx));
+    }
+
+    /// Patterns panel's "Delete pattern" — removes every placement of
+    /// this pattern from the Playlist's own buffer (with the same
+    /// fade-out every other block deletion gets) before handing the
+    /// pattern itself off to `ChannelRack::delete_pattern`, mirroring
+    /// `patternActions.deletePatterns`' own split between
+    /// `placementStore` and `patternStore`.
+    fn delete_pattern(&mut self, pattern_id: u32, cx: &mut Context<Self>) {
+        let pattern_list = self.channel_rack.read(cx).patterns().to_vec();
+        let mut kept = Vec::with_capacity(self.placements.len());
+        for placement in std::mem::take(&mut self.placements) {
+            if placement.sample_path.is_empty() && placement.pattern_id == pattern_id {
+                let name = block_label(&placement, &pattern_list);
+                self.dying.push(DyingPlacement { placement, pattern_name: name, died_at: Instant::now() });
+            } else {
+                kept.push(placement);
+            }
+        }
+        self.placements = kept;
+        self.commit_live(cx);
+        self.channel_rack.update(cx, |rack, cx| {
+            rack.delete_pattern(pattern_id, cx);
+            rack.persist();
+        });
+    }
 }
 
 impl Render for Playlist {
@@ -336,8 +410,9 @@ impl Render for Playlist {
         let playing = rack.is_playing();
         let song_step = if song_mode && playing { rack.song_step() } else { -1.0 };
         let beats_per_bar = rack.beats_per_bar().max(1);
-        let patterns: Vec<(u32, String, f64)> =
-            rack.patterns().iter().map(|p| (p.id, p.name.clone(), self.pattern_length_beats(p.id, cx))).collect();
+        let selected_pattern_id = rack.selected_pattern_id();
+        let patterns: Vec<(u32, String, f64, u32)> =
+            rack.patterns().iter().map(|p| (p.id, p.name.clone(), self.pattern_length_beats(p.id, cx), p.color)).collect();
 
         let pattern_list = rack.patterns();
         let blocks: Vec<(Placement, String)> =
@@ -373,10 +448,14 @@ impl Render for Playlist {
         let mut block_layer = div().absolute().left_0().top_0().size_full();
         for (placement, name) in &blocks {
             let is_clip = !placement.sample_path.is_empty();
-            let length = if is_clip {
-                placement.length_beats.max(0.0)
+            let (length, color) = if is_clip {
+                (placement.length_beats.max(0.0), 0)
             } else {
-                patterns.iter().find(|(id, ..)| *id == placement.pattern_id).map(|(_, _, l)| *l).unwrap_or(4.0)
+                patterns
+                    .iter()
+                    .find(|(id, ..)| *id == placement.pattern_id)
+                    .map(|(_, _, l, c)| (*l, *c))
+                    .unwrap_or((4.0, 0))
             };
             let left = placement.start_beat as f32 * BEAT_W - scroll_x;
             let top = placement.track_id as f32 * ROW_H - scroll_y;
@@ -420,7 +499,7 @@ impl Render for Playlist {
                             .h(px(TITLE_H))
                             .w_full()
                             .flex_shrink_0()
-                            .bg(theme::pattern_color(placement.pattern_id))
+                            .bg(pattern_display_color(placement.pattern_id, color))
                             .flex()
                             .items_center()
                             .px_1()
@@ -436,7 +515,7 @@ impl Render for Playlist {
             let length = if !placement.sample_path.is_empty() {
                 placement.length_beats.max(0.0)
             } else {
-                patterns.iter().find(|(id, ..)| *id == placement.pattern_id).map(|(_, _, l)| *l).unwrap_or(4.0)
+                patterns.iter().find(|(id, ..)| *id == placement.pattern_id).map(|(_, _, l, _)| *l).unwrap_or(4.0)
             };
             let left = placement.start_beat as f32 * BEAT_W - scroll_x;
             let top = placement.track_id as f32 * ROW_H - scroll_y;
@@ -463,47 +542,145 @@ impl Render for Playlist {
             );
         }
 
-        let mut pattern_bar = div().flex().flex_row().gap_1().px_2().items_center();
-        for (id, name, _) in &patterns {
-            let is_selected = *id == rack.selected_pattern_id();
+        // The side patterns panel — ports `PatternsPanel.svelte`: a
+        // vertical list of cards (select on click, inline rename on
+        // double-click, a right-click menu for rename/recolor/delete),
+        // with a `+` footer button to add a new pattern. Lives to the
+        // left of everything else (track labels, ruler, grid), same as
+        // the original's own panel sits to the left of its
+        // `.timeline-col`.
+        let playlist_entity = cx.entity();
+        let mut patterns_list = div().flex().flex_col().gap_1().p_1();
+        for (id, name, _, color) in &patterns {
             let id = *id;
-            pattern_bar = pattern_bar.child(
+            let is_selected = id == selected_pattern_id;
+            let is_renaming = self.renaming_pattern_id == Some(id);
+            let swatch_color = pattern_display_color(id, *color);
+            let playlist_for_rename = playlist_entity.clone();
+            let playlist_for_delete = playlist_entity.clone();
+            let rack_recolor = self.channel_rack.clone();
+
+            let name_area: gpui::AnyElement = if is_renaming {
                 div()
-                    .id(("pattern", id as usize))
-                    .px_2()
-                    .h(px(20.0))
-                    .rounded(theme::RADIUS_SM)
+                    .id(("pattern-rename", id as usize))
+                    .flex_1()
+                    .h(px(18.0))
+                    .rounded(theme::RADIUS_XS)
+                    .border_1()
+                    .border_color(theme::accent())
+                    .bg(theme::BG_APP.alpha(0.6))
                     .flex()
                     .items_center()
-                    .text_size(px(10.0))
-                    .bg(if is_selected { theme::pattern_color(id) } else { theme::BG_PILL })
-                    .text_color(if is_selected { theme::accent_text() } else { theme::accent_dim() })
-                    .cursor_pointer()
-                    .when(!is_selected, |d| d.hover(|s| s.bg(theme::BG_PILL_HOVER)))
+                    .px_1()
+                    .child(Input::new(&self.rename_input).appearance(false).text_size(px(11.0)))
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .text_size(px(11.0))
+                    .text_color(if is_selected { theme::MAIN_TEXT } else { theme::accent_dim() })
                     .child(name.clone())
-                    .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                        this.channel_rack.update(cx, |rack, cx| rack.select_pattern(id, cx));
-                    })),
+                    .into_any_element()
+            };
+
+            patterns_list = patterns_list.child(
+                div()
+                    .id(("pattern-card", id as usize))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .h(px(PATTERN_CARD_H))
+                    .px_2()
+                    .rounded(theme::RADIUS_SM)
+                    .border_1()
+                    .border_color(if is_selected { swatch_color } else { theme::BORDER })
+                    .when(is_selected, |d| d.bg(swatch_color.alpha(0.14)))
+                    .when(!is_selected, |d| d.bg(theme::BG_PILL).hover(|s| s.bg(theme::BG_PILL_HOVER)))
+                    .cursor_pointer()
+                    .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(swatch_color).flex_shrink_0())
+                    .child(name_area)
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                        if ev.click_count() >= 2 {
+                            this.start_pattern_rename(id, window, cx);
+                        } else if !is_renaming {
+                            this.channel_rack.update(cx, |rack, cx| rack.select_pattern(id, cx));
+                        }
+                    }))
+                    .context_menu(move |menu, _, _| {
+                        menu.item(PopupMenuItem::new("Rename pattern").on_click({
+                            let playlist = playlist_for_rename.clone();
+                            move |_, window, cx: &mut App| {
+                                playlist.update(cx, |p, cx| p.start_pattern_rename(id, window, cx));
+                            }
+                        }))
+                        .separator()
+                        .item(PopupMenuItem::new("Recolor randomly").on_click({
+                            let rack_recolor = rack_recolor.clone();
+                            move |_, _, cx: &mut App| rack_recolor.update(cx, |r, cx| r.recolor_pattern_randomly(id, cx))
+                        }))
+                        .separator()
+                        .item(PopupMenuItem::new("Delete pattern").on_click({
+                            let playlist = playlist_for_delete.clone();
+                            move |_, _, cx: &mut App| {
+                                playlist.update(cx, |p, cx| p.delete_pattern(id, cx));
+                            }
+                        }))
+                    }),
             );
         }
-        pattern_bar = pattern_bar.child(
-            div()
-                .id("add-pattern")
-                .px_2()
-                .h(px(20.0))
-                .rounded(theme::RADIUS_SM)
-                .flex()
-                .items_center()
-                .text_size(px(10.0))
-                .bg(theme::BG_PILL)
-                .cursor_pointer()
-                .hover(|s| s.bg(theme::BG_PILL_HOVER))
-                .active(|s| s.bg(theme::BG_PILL_ACTIVE))
-                .child("+ Pattern")
-                .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                    this.channel_rack.update(cx, |rack, cx| rack.add_pattern(cx));
-                })),
-        );
+
+        let patterns_panel = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w(px(PATTERNS_PANEL_W))
+            .h_full()
+            .bg(theme::BG_PANEL)
+            .border_r_1()
+            .border_color(theme::BORDER)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_1()
+                    .text_size(px(10.0))
+                    .text_color(theme::accent_dim())
+                    .border_b_1()
+                    .border_color(theme::BORDER)
+                    .child("PATTERNS"),
+            )
+            .child(div().flex_1().min_h_0().child(patterns_list).overflow_y_scrollbar())
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_center()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(theme::BORDER)
+                    .child(
+                        div()
+                            .id("add-pattern")
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(theme::RADIUS_SM)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(13.0))
+                            .bg(theme::BG_PILL)
+                            .text_color(theme::accent_dim())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::BG_PILL_HOVER))
+                            .active(|s| s.bg(theme::BG_PILL_ACTIVE))
+                            .child("+")
+                            .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                                this.channel_rack.update(cx, |rack, cx| rack.add_pattern(cx));
+                            })),
+                    ),
+            );
 
         // Numbers the grid's bold bar gridlines (see `paint_lanes`) — only
         // the bars actually in view, mirroring how `paint_lanes` itself
@@ -533,55 +710,51 @@ impl Render for Playlist {
         div()
             .size_full()
             .flex()
-            .flex_col()
+            .flex_row()
             .bg(theme::BG_APP)
             .font_family(theme::FONT_UI)
-            .child(
-                div()
-                    .h(px(24.0))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .bg(theme::BG_PANEL)
-                    .border_b_1()
-                    .border_color(theme::BORDER)
-                    .text_color(theme::accent_dim())
-                    .child(pattern_bar),
-            )
-            .child(
-                div()
-                    .h(px(RULER_H))
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .bg(theme::BG_PANEL)
-                    .border_b_1()
-                    .border_color(theme::BORDER)
-                    .child(div().w(px(TRACK_PANEL_W)).h_full())
-                    .child(
-                        div()
-                            .flex_1()
-                            .h_full()
-                            .relative()
-                            .overflow_hidden()
-                            .cursor_pointer()
-                            .child(ruler_labels)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                    this.handle_ruler_click(ev.position, cx)
-                                }),
-                            ),
-                    ),
-            )
+            .child(patterns_panel)
             .child(
                 div()
                     .flex_1()
-                    .w_full()
+                    .h_full()
+                    .min_w_0()
                     .flex()
-                    .flex_row()
-                    .child(track_labels)
+                    .flex_col()
                     .child(
+                        div()
+                            .h(px(RULER_H))
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .bg(theme::BG_PANEL)
+                            .border_b_1()
+                            .border_color(theme::BORDER)
+                            .child(div().w(px(TRACK_PANEL_W)).h_full())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h_full()
+                                    .relative()
+                                    .overflow_hidden()
+                                    .cursor_pointer()
+                                    .child(ruler_labels)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                            this.handle_ruler_click(ev.position, cx)
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .child(track_labels)
+                            .child(
                         div()
                             .flex_1()
                             .h_full()
@@ -670,6 +843,7 @@ impl Render for Playlist {
                                 }),
                             ),
                     ),
+            )
             )
     }
 }

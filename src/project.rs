@@ -178,6 +178,12 @@ pub struct Pattern {
     #[serde(default)]
     pub name: String,
     pub length_beats: f64,
+    /// Packed `0xRRGGBB` — same numeric-sentinel convention as
+    /// `Channel::color`: `0` means "no override, derive a color from
+    /// `id`" (see `theme::pattern_color`), set only by the Playlist
+    /// patterns panel's "Recolor randomly".
+    #[serde(default)]
+    pub color: u32,
 }
 
 /// A block placed on a Playlist track — either a pattern (the common
@@ -292,7 +298,7 @@ impl Default for ProjectFile {
             channels: ChannelsXml::default(),
             content: ContentXml::default(),
             patterns: PatternsXml {
-                items: vec![Pattern { id: 1, name: "Pattern 1".to_string(), length_beats: 4.0 }],
+                items: vec![Pattern { id: 1, name: "Pattern 1".to_string(), length_beats: 4.0, color: 0 }],
             },
             placements: PlacementsXml::default(),
             mixer_tracks: MixerTracksXml::default(),
