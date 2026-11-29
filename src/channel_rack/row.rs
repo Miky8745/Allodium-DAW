@@ -2,9 +2,10 @@
 //! sample box (audition/rename/recolor/delete live here), the row
 //! select-toggle, and the 16-step sequencer. Ports `ChannelRow.svelte`.
 
+use gpui::assets::IconName;
 use gpui::component::input::Input;
 use gpui::component::menu::{ContextMenuExt, PopupMenuItem};
-use gpui::component::InteractiveElementExt as _;
+use gpui::component::{Icon, InteractiveElementExt as _, Sizable};
 use gpui::{
     App, ClickEvent, Context, Div, Entity, Focusable, Hsla, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels,
     Point, Render, ScrollEvent, Styled, Window, div, prelude::*, px,
@@ -499,7 +500,13 @@ impl ChannelRack {
             step_row.flex_none().into_any_element()
         };
 
-        let name_label = if ch.name.is_empty() { "Drop sample".to_string() } else { ch.name.clone() };
+        let name_label = if !ch.name.is_empty() {
+            ch.name.clone()
+        } else if ch.plugin == crate::plugin::BLOOM_ID {
+            "Bloom".to_string()
+        } else {
+            "Drop sample".to_string()
+        };
         let is_renaming = self.renaming_channel_id == Some(id);
         let is_multi_selected = self.multi_selected.contains(&id);
         let is_piano_target = self.selected_channel_id == Some(id);
@@ -520,12 +527,16 @@ impl ChannelRack {
                 .into_any_element()
         } else {
             let rack_open = rack.clone();
+            let rack_dblclick = rack.clone();
             let rack_fill2 = rack.clone();
             let rack_fill4 = rack.clone();
             let rack_fill8 = rack.clone();
             let rack_rename = rack.clone();
             let rack_recolor = rack.clone();
             let rack_delete = rack.clone();
+            let rack_bloom = rack.clone();
+            let rack_remove_plugin = rack.clone();
+            let has_plugin = !ch.plugin.is_empty();
             div()
                 .id(("sample", id as usize))
                 .w(px(name_col_width))
@@ -534,15 +545,23 @@ impl ChannelRack {
                 .border_1()
                 .border_color(theme::BORDER)
                 .when(ch.color != 0, |d| d.bg(gpui::rgb(ch.color)))
-                .when(ch.color == 0, |d| d.bg(theme::BG_APP.alpha(0.5)))
+                .when(ch.color == 0 && !has_plugin, |d| d.bg(theme::BG_APP.alpha(0.5)))
+                // A Bloom-assigned channel with no custom color gets a
+                // faint tint in its own identity color instead of the
+                // plain default background — the row-level cue that
+                // something besides "just a sample" is attached here,
+                // matching the Instrument window's own identity color.
+                .when(ch.color == 0 && has_plugin, |d| d.bg(crate::instrument_window::IDENTITY_COLOR.alpha(0.16)))
                 .when(is_piano_target, |d| d.border_color(theme::accent()))
                 .flex()
                 .items_center()
+                .gap_1()
                 .px_2()
                 .overflow_hidden()
                 .cursor_default()
                 .text_size(px(11.0))
                 .text_color(if ch.color != 0 { contrast_text_color(ch.color) } else { theme::MAIN_TEXT })
+                .when(has_plugin, |d| d.child(Icon::new(IconName::Flower2).small().text_color(crate::instrument_window::IDENTITY_COLOR)))
                 .child(name_label)
                 // Dropping a sample dragged from the File Browser here
                 // replaces this channel's sample in place — see
@@ -552,15 +571,37 @@ impl ChannelRack {
                     this.assign_sample(id, std::path::PathBuf::from(payload.path.clone()), cx);
                 }))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, _, _| this.audition(id)))
-                .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                // Double-click: opens the assigned plugin's own window
+                // (today, always Bloom — `instrument_window::open`) when
+                // one is assigned, or the Piano Roll otherwise — ports
+                // Allodium-tauri's own "double-clicking the sample field
+                // opens the assigned plugin, or the Piano Roll when
+                // there is none."
+                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                     if ev.click_count() >= 2 {
-                        this.select_channel(id, cx);
+                        if has_plugin {
+                            crate::instrument_window::open(id, &rack_dblclick, window, cx);
+                        } else {
+                            this.select_channel(id, cx);
+                        }
                     }
                 }))
                 .context_menu(move |menu, _, _| {
                     menu.item(PopupMenuItem::new("Open in Piano Roll").on_click({
                         let rack = rack_open.clone();
                         move |_, _, cx: &mut App| rack.update(cx, |r, cx| r.select_channel(id, cx))
+                    }))
+                    .separator()
+                    .item(PopupMenuItem::new("Plugins: Bloom").on_click({
+                        let rack = rack_bloom.clone();
+                        move |_, window, cx: &mut App| {
+                            rack.update(cx, |r, cx| r.assign_bloom(id, cx));
+                            crate::instrument_window::open(id, &rack, window, cx);
+                        }
+                    }))
+                    .item(PopupMenuItem::new("Remove plugin").on_click({
+                        let rack = rack_remove_plugin.clone();
+                        move |_, _, cx: &mut App| rack.update(cx, |r, cx| r.remove_plugin(id, cx))
                     }))
                     .separator()
                     .item(PopupMenuItem::new("Fill every 2 steps").on_click({

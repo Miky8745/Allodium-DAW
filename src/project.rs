@@ -18,6 +18,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::instrument::InstrumentSettings;
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Channel {
@@ -41,6 +43,17 @@ pub struct Channel {
     /// fields here use a sentinel rather than `Option`.
     #[serde(default)]
     pub color: u32,
+    /// Which `crate::plugin` entry is assigned, `""` = none — same
+    /// empty-string-sentinel convention `sample_path` above uses.
+    /// `crate::plugin::BLOOM_ID` is the only one today. See
+    /// `docs/stage-11-plugin-system.md`.
+    #[serde(default)]
+    pub plugin: String,
+    /// Bloom's own settings, read only while `plugin == BLOOM_ID`.
+    /// `#[serde(default)]` so every project saved before Bloom existed
+    /// loads straight into its (inert) defaults.
+    #[serde(default)]
+    pub instrument: InstrumentSettings,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -453,6 +466,8 @@ mod tests {
             volume: 0.8,
             mixer_track: 0,
             color: 0,
+            plugin: String::new(),
+            instrument: Default::default(),
         });
         project.content.items.push(PatternContentEntry {
             pattern_id: 1,

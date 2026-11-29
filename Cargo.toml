@@ -2,6 +2,7 @@
 name = "allodium"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
 # Renamed via Cargo's package-rename: gpui-kit re-exports the whole real

@@ -27,6 +27,14 @@ pub enum Envelope {
     /// called (key-up), at which point it ramps to silence over
     /// `RELEASE_SECS` from whatever level it was at.
     Sustained { declick_frames: u64, decay_frames: u64, release_frames: u64, release_at: Option<u64> },
+    /// Bloom's own amp envelope (`instrument::VoiceShape`'s
+    /// attack/decay/sustain/release, all real seconds, unlike `Shaped`'s
+    /// fixed `DECAY_SECS`/`SUSTAIN_LEVEL`/`RELEASE_SECS` and its
+    /// "attack is 0, samples carry their own" assumption). The release
+    /// tail is appended *after* `duration_frames`, same as
+    /// `shaped_with_release` — ringing on past the note's own scheduled
+    /// end rather than being squeezed inside it.
+    Adsr { attack_frames: u64, decay_frames: u64, duration_frames: u64, sustain_level: f32, release_frames: u64 },
 }
 
 fn declick_frames(sample_rate: u32) -> u64 {
@@ -89,6 +97,18 @@ impl Envelope {
         let sustain = duration_frames.saturating_sub(decay);
         let release = ((release_seconds(release_param) * sample_rate as f32) as u64).max(1);
         Envelope::Shaped { decay_frames: decay, sustain_frames: sustain, release_frames: release, declick_frames: declick_frames(sample_rate) }
+    }
+
+    /// `attack`/`decay`/`release` in seconds, `sustain` `0..1` of peak —
+    /// straight from `instrument::VoiceShape`.
+    pub fn adsr(duration_frames: u64, attack: f64, decay: f64, sustain: f64, release: f64, sample_rate: u32) -> Self {
+        Envelope::Adsr {
+            attack_frames: (attack * sample_rate as f64).max(1.0) as u64,
+            decay_frames: (decay * sample_rate as f64) as u64,
+            duration_frames,
+            sustain_level: sustain.clamp(0.0, 1.0) as f32,
+            release_frames: ((release * sample_rate as f64) as u64).max(1),
+        }
     }
 
     pub fn sustained(sample_rate: u32) -> Self {
@@ -158,6 +178,29 @@ impl Envelope {
                 };
                 Some(declick(frame, declick_frames) * shape)
             }
+            Envelope::Adsr { attack_frames, decay_frames, duration_frames, sustain_level, release_frames } => {
+                let level_at = |x: u64| -> f32 {
+                    if x < attack_frames {
+                        x as f32 / attack_frames.max(1) as f32
+                    } else if x < attack_frames + decay_frames {
+                        let t = (x - attack_frames) as f32 / decay_frames.max(1) as f32;
+                        1.0 + (sustain_level - 1.0) * t
+                    } else {
+                        sustain_level
+                    }
+                };
+                if frame < duration_frames {
+                    Some(level_at(frame))
+                } else {
+                    let into_release = frame - duration_frames;
+                    if into_release >= release_frames {
+                        return None;
+                    }
+                    let level_at_release_start = level_at(duration_frames);
+                    let t = into_release as f32 / release_frames.max(1) as f32;
+                    Some(level_at_release_start * (1.0 - t))
+                }
+            }
         }
     }
 }
@@ -191,6 +234,24 @@ mod tests {
         assert!(env.gain_at(0).is_some());
         assert!(env.gain_at(9).is_some());
         assert!(env.gain_at(10).is_none());
+    }
+
+    #[test]
+    fn adsr_envelope_ramps_up_through_a_real_attack_stage() {
+        let env = Envelope::adsr(48000, 0.1, 0.05, 0.6, 0.05, 48000); // 100ms attack
+        let early = env.gain_at(1000).unwrap();
+        let later = env.gain_at(4000).unwrap();
+        assert!(early < later, "gain should still be climbing partway through the attack stage");
+        assert!(early > 0.0);
+    }
+
+    #[test]
+    fn adsr_envelope_rings_past_duration_for_its_release_tail_then_ends() {
+        let env = Envelope::adsr(1000, 0.001, 0.001, 0.7, 0.1, 48000); // 0.1s release, appended after duration
+        assert!(env.gain_at(999).is_some());
+        assert!(env.gain_at(1000).is_some(), "release tail starts right at duration, not before");
+        assert!(env.gain_at(1000 + (0.1 * 48000.0) as u64 - 1).is_some());
+        assert!(env.gain_at(1000 + (0.1 * 48000.0) as u64).is_none());
     }
 
     #[test]

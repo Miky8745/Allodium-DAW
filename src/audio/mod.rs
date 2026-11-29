@@ -27,7 +27,45 @@ use system_capture::SystemCapture;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
-use crate::project::{Note, ProjectFile};
+use crate::instrument::{self, InstrumentSettings, SfzInstrument, SfzLoop};
+use crate::project::{Channel, Note, ProjectFile};
+
+/// An instrument-enabled (`crate::plugin::BLOOM_ID`-assigned) channel's
+/// audio-thread-ready data: its settings plus whichever preset is
+/// loaded, if any, plus just that preset's own subset of the engine's
+/// shared sample cache — resolved once here (UI thread, at snapshot-build
+/// time) rather than making the real-time callback reach into the
+/// UI-owned `samples` map itself. `None` on `ChannelVoiceData::instrument`
+/// means "plain sample channel, no instrument" — the pre-Bloom behavior,
+/// completely unchanged.
+pub struct InstrumentVoiceData {
+    pub settings: InstrumentSettings,
+    pub preset: Option<Arc<SfzInstrument>>,
+    pub region_samples: HashMap<String, Arc<SampleBuffer>>,
+}
+
+/// Builds a channel's `InstrumentVoiceData` if Bloom is actually on for
+/// it (`crate::instrument::channel_sound`-equivalent gate: assigned *and*
+/// switched on — see `project::Channel`'s own doc comment on `plugin`).
+/// Loads (and caches, via `instrument::load_preset`) the preset text
+/// itself from disk if one is set — a cheap, already-cached lookup after
+/// the first time, same cost `instrument::load_preset` already pays for
+/// the Instrument window's own preset browser.
+fn build_instrument_voice_data(ch: &Channel, samples: &HashMap<String, Arc<SampleBuffer>>) -> Option<InstrumentVoiceData> {
+    if ch.plugin != crate::plugin::BLOOM_ID || !ch.instrument.enabled {
+        return None;
+    }
+    let preset = if ch.instrument.preset_path.is_empty() { None } else { instrument::load_preset(&ch.instrument.preset_path) };
+    let mut region_samples = HashMap::new();
+    if let Some(preset) = &preset {
+        for path in instrument::presets_samples(preset) {
+            if let Some(sample) = samples.get(&path) {
+                region_samples.insert(path, sample.clone());
+            }
+        }
+    }
+    Some(InstrumentVoiceData { settings: ch.instrument.clone(), preset, region_samples })
+}
 
 /// One Playlist placement's audio-thread-ready data: the step range it
 /// occupies in the song timeline, plus that placement's pattern's channel
@@ -91,7 +129,12 @@ pub fn build_song_snapshot(project: &ProjectFile, samples: &HashMap<String, Arc<
             .items
             .iter()
             .filter_map(|ch| {
-                let sample = samples.get(&ch.sample_path)?.clone();
+                let instrument = build_instrument_voice_data(ch, samples);
+                let has_preset = instrument.as_ref().map(|i| i.preset.is_some()).unwrap_or(false);
+                let sample = if has_preset { None } else { samples.get(&ch.sample_path).cloned() };
+                if sample.is_none() && !has_preset {
+                    return None;
+                }
                 let content = project
                     .content
                     .items
@@ -105,6 +148,7 @@ pub fn build_song_snapshot(project: &ProjectFile, samples: &HashMap<String, Arc<
                     pan: ch.pan as f32,
                     muted: ch.muted || (any_soloed && !ch.soloed),
                     bus: ch.mixer_track,
+                    instrument,
                 })
             })
             .collect();
@@ -128,7 +172,12 @@ pub struct ChannelVoiceData {
     /// slide note's target voices to exactly this channel's own, not
     /// some other channel's that happens to use the same note color.
     pub id: u32,
-    pub sample: Arc<SampleBuffer>,
+    /// `None` for an instrument channel playing entirely from a loaded
+    /// preset (`instrument.preset.is_some()`) with no sample of its own
+    /// assigned — every other channel (plain, or an instrument with no
+    /// preset loaded yet) always has one, enforced by `build_snapshot`/
+    /// `build_song_snapshot` skipping the channel entirely otherwise.
+    pub sample: Option<Arc<SampleBuffer>>,
     pub notes: Vec<Note>,
     pub volume: f32,
     pub pan: f32,
@@ -142,6 +191,9 @@ pub struct ChannelVoiceData {
     /// "every channel routes to Master until explicitly assigned
     /// elsewhere"), otherwise a `MixerTrack` id.
     pub bus: u32,
+    /// `Some` when Bloom is assigned and switched on for this channel —
+    /// see `build_instrument_voice_data`.
+    pub instrument: Option<InstrumentVoiceData>,
 }
 
 pub struct PlaybackSnapshot {
@@ -235,7 +287,12 @@ pub fn build_snapshot(
         .items
         .iter()
         .filter_map(|ch| {
-            let sample = samples.get(&ch.sample_path)?.clone();
+            let instrument = build_instrument_voice_data(ch, samples);
+            let has_preset = instrument.as_ref().map(|i| i.preset.is_some()).unwrap_or(false);
+            let sample = if has_preset { None } else { samples.get(&ch.sample_path).cloned() };
+            if sample.is_none() && !has_preset {
+                return None;
+            }
             let content = project
                 .content
                 .items
@@ -249,6 +306,7 @@ pub fn build_snapshot(
                 pan: ch.pan as f32,
                 muted: ch.muted || (any_soloed && !ch.soloed),
                 bus: ch.mixer_track,
+                instrument,
             })
         })
         .collect();
@@ -263,6 +321,7 @@ pub fn build_snapshot(
 /// default `mod_x: 1.0` which maps to a cutoff at/above Nyquist) skips the
 /// coefficient math entirely rather than running an identity filter, so
 /// the common "no filtering" case costs nothing extra per sample.
+#[derive(Clone, Copy)]
 enum BiquadLowpass {
     Bypass,
     Active { b0: f32, b1: f32, b2: f32, a1: f32, a2: f32, x1: f32, x2: f32, y1: f32, y2: f32 },
@@ -382,6 +441,22 @@ struct Voice {
     channel_id: u32,
     note_color: u32,
     slide: Option<Slide>,
+    /// `Some((start, end))` (source frames): once playback position
+    /// reaches `end`, wrap back to `start` instead of ending the voice —
+    /// how a voice outlives its own sample data. `None` means "play
+    /// through once and stop at the sample's natural end" (step/drum
+    /// one-shots via `Envelope::ring`, and an SFZ region explicitly
+    /// marked `one_shot` with no loop points — both cases where ringing
+    /// out short is the intended, documented behavior, not a bug).
+    /// Every other voice (a Piano-Roll/step note shaped to an envelope
+    /// duration, a live-held note, an SFZ sustain region) gets a loop
+    /// range — `(0, sample.frame_count())` when nothing more specific is
+    /// known — so a note longer than its underlying sample's recorded
+    /// length keeps sounding for its envelope's whole duration instead of
+    /// silently running out of frames partway through. See
+    /// `docs/stage-11-plugin-system.md`'s "signal duration vs. envelope
+    /// duration" note for why this was a real bug, not a hypothetical one.
+    loop_range: Option<(u64, u64)>,
 }
 
 impl Voice {
@@ -397,6 +472,7 @@ impl Voice {
         channel_id: u32,
         note_color: u32,
         filter: BiquadLowpass,
+        loop_range: Option<(u64, u64)>,
     ) -> Self {
         let rate_correction = sample.sample_rate as f64 / out_sample_rate as f64;
         Voice {
@@ -413,6 +489,7 @@ impl Voice {
             channel_id,
             note_color,
             slide: None,
+            loop_range,
         }
     }
 
@@ -423,7 +500,7 @@ impl Voice {
     /// neutral values instead of making every one of those call sites
     /// spell them out.
     fn new_plain(sample: Arc<SampleBuffer>, pitch_rate: f64, volume: f32, pan: f32, envelope: Envelope, out_sample_rate: u32, bus: u32) -> Self {
-        Self::new(sample, pitch_rate, volume, pan, envelope, out_sample_rate, bus, 0, 0, BiquadLowpass::bypass())
+        Self::new(sample, pitch_rate, volume, pan, envelope, out_sample_rate, bus, 0, 0, BiquadLowpass::bypass(), None)
     }
 
     /// A live-held note (QWERTY keyboard-to-piano key-down): sustains at
@@ -435,6 +512,9 @@ impl Voice {
     fn new_live(sample: Arc<SampleBuffer>, pitch: i32, volume: f32, pan: f32, out_sample_rate: u32) -> Self {
         let rate_correction = sample.sample_rate as f64 / out_sample_rate as f64;
         let playback_rate = pitch_to_playback_rate(pitch) * rate_correction;
+        // Held indefinitely until key-up, so it must loop rather than go
+        // silent the moment the sample's own recorded length runs out.
+        let loop_range = Some((0, sample.frame_count()));
         Voice {
             sample,
             pos: 0.0,
@@ -449,6 +529,7 @@ impl Voice {
             channel_id: 0,
             note_color: 0,
             slide: None,
+            loop_range,
         }
     }
 
@@ -478,13 +559,40 @@ impl Voice {
             }
         }
         let total_frames = self.sample.frame_count();
-        let idx = self.pos.floor() as u64;
-        if idx >= total_frames {
+        if total_frames == 0 {
             return false;
         }
+        match self.loop_range {
+            Some((start, end)) => {
+                // Clamped/defensive: a malformed or out-of-range SFZ loop
+                // point (or a sample that got shorter than a stored
+                // `(0, old_len)` range somehow) still loops something
+                // sane rather than panicking or stalling.
+                let end = end.clamp(start + 1, total_frames);
+                if self.pos >= end as f64 {
+                    let loop_len = (end - start) as f64;
+                    self.pos = start as f64 + (self.pos - start as f64) % loop_len;
+                }
+            }
+            None if self.pos >= total_frames as f64 => return false,
+            None => {}
+        }
+        let idx = self.pos.floor() as u64;
         let frac = self.pos.fract() as f32;
         let s0 = self.read_mono(idx);
-        let s1 = if idx + 1 < total_frames { self.read_mono(idx + 1) } else { s0 };
+        let next_idx = idx + 1;
+        let s1 = if next_idx < total_frames {
+            match self.loop_range {
+                // At the loop's own end (not just the sample's), the next
+                // frame to interpolate towards is the loop's start, not
+                // whatever raw sample data happens to sit right after it
+                // — avoids a tiny click at every loop wrap.
+                Some((start, end)) if next_idx >= end.min(total_frames) => self.read_mono(start),
+                _ => self.read_mono(next_idx),
+            }
+        } else {
+            s0
+        };
         let sample_val = self.filter.process(s0 + (s1 - s0) * frac);
 
         let gain = env_gain * self.volume;
@@ -524,7 +632,7 @@ impl Voice {
 /// A `note.slide` note never starts a voice of its own — instead it bends
 /// every still-ringing voice from this same channel and note color
 /// (`Voice::begin_slide`), per `Note::slide`'s own doc comment.
-fn trigger_channel_step(ch: &ChannelVoiceData, step: i64, bpm: f64, out_sample_rate: u32, voices: &mut Vec<Voice>) {
+fn trigger_channel_step(ch: &ChannelVoiceData, step: i64, bpm: f64, out_sample_rate: u32, voices: &mut Vec<Voice>, rand_state: &mut u64) {
     if ch.muted || step < 0 {
         return;
     }
@@ -545,10 +653,23 @@ fn trigger_channel_step(ch: &ChannelVoiceData, step: i64, bpm: f64, out_sample_r
             continue;
         }
 
+        if let Some(inst) = &ch.instrument {
+            trigger_instrument_note(ch, inst, note, duration_frames, out_sample_rate, voices, rand_state);
+            continue;
+        }
+
+        let Some(sample) = ch.sample.clone() else { continue }; // see `ChannelVoiceData::sample`'s doc comment
         let pan = (ch.pan + (note.pan as f32 - 0.5)).clamp(0.0, 1.0);
         let filter = BiquadLowpass::new(mod_x_to_cutoff_hz(note.mod_x), mod_y_to_q(note.mod_y), out_sample_rate);
+        // Loops the whole sample rather than `Envelope::ring`'s "stop at
+        // the sample's own natural end": a Piano-Roll/step note's length
+        // is author-controlled and routinely outlasts a short one-shot
+        // recording (a snapped-in drum hit stretched into a held pad, a
+        // long sustained note), so the envelope — not the wav file's own
+        // length — is what should decide when the voice actually stops.
+        let loop_range = Some((0, sample.frame_count()));
         voices.push(Voice::new(
-            ch.sample.clone(),
+            sample,
             rate,
             ch.volume * note.velocity as f32,
             pan,
@@ -558,7 +679,122 @@ fn trigger_channel_step(ch: &ChannelVoiceData, step: i64, bpm: f64, out_sample_r
             ch.id,
             note.color,
             filter,
+            loop_range,
         ));
+    }
+}
+
+/// An SFZ region's loop spec, in source frames, to a `Voice::loop_range`
+/// (output-rate-agnostic — `Voice` always deals in the sample's own
+/// stored frame indices, same as its existing `pos`/`frame_count`).
+/// `None` for a one-shot region with no loop points at all mirrors
+/// `Envelope::Ring`'s own "ring to the sample's natural end" — SFZ's own
+/// documented one-shot behavior. Every other case (an explicit loop, a
+/// `'whole'`-file loop, or — the fix this stage was actually about — a
+/// *non*-one-shot region with no loop points of its own) loops rather
+/// than risks going silent before its envelope ends; see this module's
+/// own `Voice::loop_range` doc comment.
+fn region_loop_range(hit: &instrument::InstrumentHit, total_frames: u64) -> Option<(u64, u64)> {
+    match &hit.loop_ {
+        Some(SfzLoop::Explicit { start, end }) => {
+            let start = (*start as u64).min(total_frames);
+            let end = (*end as u64).min(total_frames);
+            if end > start { Some((start, end)) } else { Some((0, total_frames)) }
+        }
+        Some(SfzLoop::Whole) => Some((0, total_frames)),
+        None if hit.one_shot => None,
+        None => Some((0, total_frames)),
+    }
+}
+
+/// `shape.filter`'s resonance (SFZ's own dB-of-peak-gain unit) to this
+/// engine's `BiquadLowpass`'s linear RBJ `Q` — an approximation (`Q ≈
+/// 10^(dB/20)`, the standard relationship between a resonant peak's gain
+/// in dB and a 2-pole filter's linear Q), not an exact port of Web
+/// Audio's own `BiquadFilterNode.Q` semantics (the engine this was
+/// originally built against). Close enough to read as "this preset's
+/// filter resonance," not meant to be bit-exact with the original.
+fn resonance_db_to_q(db: f64) -> f32 {
+    (10f64.powf(db / 20.0) as f32).clamp(0.5, 20.0)
+}
+
+/// Builds every voice one instrument (Bloom-assigned-and-on) channel's
+/// note triggers — either its loaded preset's matching regions
+/// (`instrument::preset_hits`, one voice per layered region), or, with no
+/// preset loaded, the channel's own sample shaped by the instrument's
+/// envelope/filter/tune (`instrument::sample_hit`). Always a full ADSR
+/// envelope (`Envelope::adsr`) with a real attack stage, unlike the
+/// fixed-shape/no-attack envelope a plain sample channel's notes get.
+///
+/// Deliberately simplified versus Allodium-tauri's own engine (noted,
+/// not silently dropped — see `docs/stage-11-plugin-system.md`): the
+/// filter envelope's own attack/decay/depth (`shape.filter.env_*`) are
+/// parsed and stored but not yet applied — only the static base cutoff/
+/// resonance plays, same as this engine's pre-existing per-note mod X/Y
+/// filter already does (it has no time-varying coefficient path at all).
+/// Highpass/bandpass filter types fall back to unfiltered (`BiquadLowpass`
+/// is a lowpass-only topology); only `FilterType::Lowpass` actually
+/// filters today.
+fn trigger_instrument_note(
+    ch: &ChannelVoiceData,
+    inst: &InstrumentVoiceData,
+    note: &Note,
+    duration_frames: u64,
+    out_sample_rate: u32,
+    voices: &mut Vec<Voice>,
+    rand_state: &mut u64,
+) {
+    let shape = instrument::instrument_shape(&inst.settings, inst.preset.as_deref());
+    let pitch = note.pitch as f64 + note.fine_pitch / 100.0;
+    let pan = (ch.pan + (note.pan as f32 - 0.5) + shape.pan as f32).clamp(0.0, 1.0);
+    let filter = match shape.filter {
+        Some(f) if f.filter_type == instrument::FilterType::Lowpass => {
+            BiquadLowpass::new(f.cutoff as f32, resonance_db_to_q(f.resonance), out_sample_rate)
+        }
+        _ => BiquadLowpass::bypass(),
+    };
+    let gain_mul = 10f64.powf(shape.gain_db / 20.0) as f32;
+    let envelope_for = || Envelope::adsr(duration_frames, shape.attack, shape.decay, shape.sustain, shape.release, out_sample_rate);
+
+    match &inst.preset {
+        Some(preset) => {
+            let rand = instrument::xorshift_rand01(rand_state);
+            for hit in instrument::preset_hits(preset, pitch, note.velocity, &shape, rand) {
+                let Some(sample) = inst.region_samples.get(&hit.path) else { continue };
+                let total_frames = sample.frame_count();
+                voices.push(Voice::new(
+                    sample.clone(),
+                    hit.rate,
+                    ch.volume * note.velocity as f32 * hit.gain as f32 * gain_mul,
+                    (pan + hit.pan as f32).clamp(0.0, 1.0),
+                    envelope_for(),
+                    out_sample_rate,
+                    ch.bus,
+                    ch.id,
+                    note.color,
+                    filter.clone(),
+                    region_loop_range(&hit, total_frames),
+                ));
+            }
+        }
+        None => {
+            let Some(sample) = ch.sample.clone() else { return };
+            let rate = pitch_to_playback_rate(note.pitch) * cents_to_rate_multiplier(note.fine_pitch);
+            let hit = instrument::sample_hit(rate, &shape);
+            voices.push(Voice::new(
+                sample.clone(),
+                hit.rate,
+                ch.volume * note.velocity as f32 * gain_mul,
+                pan,
+                envelope_for(),
+                out_sample_rate,
+                ch.bus,
+                ch.id,
+                note.color,
+                filter,
+                Some((0, sample.frame_count())),
+            ));
+        }
     }
 }
 
@@ -1042,6 +1278,10 @@ impl AudioEngine {
         let mut song_length_steps: i64 = 16;
         let mut voices: Vec<Voice> = Vec::new();
         let mut last_triggered_step: i64 = -1;
+        // `instrument::xorshift_rand01`'s running seed — Bloom's
+        // `lorand`/`hirand` random-layer draw, one advance per instrument
+        // note triggered. Never 0 (xorshift64 stalls at a 0 seed).
+        let mut rand_state: u64 = 0x2545_f491_4f6c_dd1d;
         let mut buses: Vec<MixerBusVoiceData> = Vec::new();
         let mut master_volume: f32 = 1.0;
         // Per-bus accumulators for one output sample-frame; index
@@ -1159,7 +1399,7 @@ impl AudioEngine {
                                         }
                                         let local_step = whole_step - start;
                                         for ch in &placement.channels {
-                                            trigger_channel_step(ch, local_step, bpm, out_sample_rate, &mut voices);
+                                            trigger_channel_step(ch, local_step, bpm, out_sample_rate, &mut voices, &mut rand_state);
                                         }
                                     }
                                     // Dragged-into-the-Playlist clips: a
@@ -1190,7 +1430,7 @@ impl AudioEngine {
                                 last_triggered_step = whole_step;
                                 let pattern_step = whole_step.rem_euclid(pattern_length_steps);
                                 for ch in &channels {
-                                    trigger_channel_step(ch, pattern_step, bpm, out_sample_rate, &mut voices);
+                                    trigger_channel_step(ch, pattern_step, bpm, out_sample_rate, &mut voices, &mut rand_state);
                                 }
                             }
                         }
@@ -1612,6 +1852,73 @@ mod spectrum_tests {
             prev = edge;
         }
         assert_eq!(bin_edge(SPECTRUM_BARS, SPECTRUM_BARS, bins), bins - 1, "the last edge should reach the top of the bin range");
+    }
+}
+
+#[cfg(test)]
+mod voice_loop_tests {
+    use super::*;
+
+    fn tiny_sample() -> Arc<SampleBuffer> {
+        // 4 frames — much shorter than the envelope duration below, so a
+        // naive "stop at the sample's own end" voice would go silent long
+        // before the note is actually supposed to be over.
+        Arc::new(SampleBuffer { channels: 1, sample_rate: 48000, data: vec![0.1, 0.2, 0.3, 0.4] })
+    }
+
+    #[test]
+    fn a_shaped_note_longer_than_its_sample_keeps_sounding_via_looping() {
+        let sample = tiny_sample();
+        let duration_frames = 48000; // 1 second — way past the 4-frame sample
+        let mut voice = Voice::new(
+            sample.clone(),
+            1.0,
+            1.0,
+            0.5,
+            Envelope::shaped_with_release(duration_frames, 0.5, 48000),
+            48000,
+            0,
+            0,
+            0,
+            BiquadLowpass::bypass(),
+            Some((0, sample.frame_count())),
+        );
+        let (mut l, mut r) = (0.0f32, 0.0f32);
+        let mut still_alive_near_end = false;
+        for _ in 0..47000 {
+            if !voice.render(&mut l, &mut r) {
+                panic!("voice died before its envelope-scheduled end, despite its sample being shorter");
+            }
+            still_alive_near_end = true;
+        }
+        assert!(still_alive_near_end);
+        // And it does eventually end once the envelope's own release tail
+        // finishes — looping forever regardless of the envelope would be
+        // its own bug.
+        let mut ended = false;
+        for _ in 0..5000 {
+            if !voice.render(&mut l, &mut r) {
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended, "a shaped envelope must still end the voice eventually");
+    }
+
+    #[test]
+    fn a_ring_one_shot_still_stops_at_its_own_sample_end_not_looping() {
+        let sample = tiny_sample();
+        let mut voice =
+            Voice::new(sample.clone(), 1.0, 1.0, 0.5, Envelope::ring(48000), 48000, 0, 0, 0, BiquadLowpass::bypass(), None);
+        let (mut l, mut r) = (0.0f32, 0.0f32);
+        let mut frames = 0;
+        while voice.render(&mut l, &mut r) {
+            frames += 1;
+            if frames > 1000 {
+                panic!("a one-shot with no loop_range must stop at the sample's own natural end, not loop forever");
+            }
+        }
+        assert!(frames > 0 && frames <= sample.frame_count() as usize);
     }
 }
 

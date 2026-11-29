@@ -21,6 +21,9 @@ What's in here so far:
   already applied at the repo root), and performance lessons, all carried
   over from `Allodium-GPUI-test`'s prototype work.
 - `stage-01-foundation.md` — what Stage 1 actually built and decided.
+- `stage-11-plugin-system.md` — Bloom (the plugin system), ported from
+  Allodium-tauri, plus the voice-loops-past-its-sample-length audio
+  engine fix that came with it.
 
 This is distinct from `PROGRESS.md` at the repo root, which is a terse
 "what stage is active / what's done" status file, not a knowledge base.

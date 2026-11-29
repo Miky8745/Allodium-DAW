@@ -54,6 +54,8 @@ use gpui::component::scroll::ScrollableElement;
 use gpui::{Context, Entity, EventEmitter, IntoElement, Render, Window, prelude::*};
 
 use crate::audio::{self, AudioEngine, SampleBuffer};
+use crate::instrument::{self, InstrumentSettings};
+use crate::plugin;
 use crate::project::{self, Channel, PatternContentEntry, ProjectFile};
 
 use drag::ActiveDrag;
@@ -163,6 +165,17 @@ pub struct ChannelRack {
     /// edit. See `save`/`save_now`'s own doc comments for what turning it
     /// off actually changes.
     autosave: bool,
+    /// The Instrument window's own dial drags (`instrument_window.rs`) —
+    /// a separate slot from `drag` above, which only ever fires from
+    /// mouse events bubbling through *this* entity's own `Render` tree.
+    /// The Instrument window is a `gpui::component::dialog::Dialog`, not
+    /// a descendant of `ChannelRack`'s own rendered div — GPUI's dialog
+    /// layer renders it as a window-level overlay instead — so its own
+    /// mouse-move/up handlers (wired directly on its content div in
+    /// `instrument_window::render`) drive this drag by calling back into
+    /// `ChannelRack` through its `Entity` handle, independent of
+    /// whatever `self.drag` is doing.
+    instrument_drag: Option<crate::instrument_window::InstrumentParamDrag>,
 }
 
 impl ChannelRack {
@@ -225,6 +238,7 @@ impl ChannelRack {
             steps_scroll: gpui::ScrollHandle::new(),
             painting_step: false,
             autosave: true,
+            instrument_drag: None,
         };
         rack.push_snapshot();
         rack
@@ -293,8 +307,28 @@ impl ChannelRack {
             .unwrap()
     }
 
+    /// Click-to-audition a channel's own sample box. Previously assumed
+    /// every channel plays straight off `Channel::sample_path` — true
+    /// before Bloom existed, but a Bloom channel playing a loaded preset
+    /// has no sample of its own at all (`ChannelVoiceData::sample` is
+    /// `None` for exactly that case — see its own doc comment), so this
+    /// silently did nothing for one. Now resolves a preset's own regions
+    /// (reference pitch C5/`project::STEP_PITCH`, full velocity) the same
+    /// way the audio engine's own `trigger_instrument_note` would, and
+    /// previews each one; a Bloom channel with no preset still falls
+    /// back to its own sample, same as a plain channel.
     fn audition(&self, channel_id: u32) {
         let Some(ch) = self.project.channels.items.iter().find(|c| c.id == channel_id) else { return };
+        if ch.plugin == plugin::BLOOM_ID && ch.instrument.enabled && !ch.instrument.preset_path.is_empty() {
+            let Some(preset) = instrument::load_preset(&ch.instrument.preset_path) else { return };
+            let shape = instrument::instrument_shape(&ch.instrument, Some(&preset));
+            for hit in instrument::preset_hits(&preset, project::STEP_PITCH as f64, 1.0, &shape, 0.5) {
+                let Some(sample) = self.samples.get(&hit.path) else { continue };
+                let pan = (ch.pan as f32 + hit.pan as f32).clamp(0.0, 1.0);
+                self.engine.preview(sample.clone(), ch.volume as f32 * hit.gain as f32, pan);
+            }
+            return;
+        }
         let Some(sample) = self.samples.get(&ch.sample_path) else { return };
         self.engine.preview(sample.clone(), ch.volume as f32, ch.pan as f32);
     }
@@ -354,6 +388,8 @@ impl ChannelRack {
             volume: 0.8,
             mixer_track: 0,
             color: 0,
+            plugin: String::new(),
+            instrument: Default::default(),
         });
         let pattern_id = self.project.selected_pattern_id;
         self.project.content.items.push(PatternContentEntry {
@@ -399,6 +435,8 @@ impl ChannelRack {
             volume: 0.8,
             mixer_track: 0,
             color: 0,
+            plugin: String::new(),
+            instrument: Default::default(),
         });
         let pattern_id = self.project.selected_pattern_id;
         self.project.content.items.push(PatternContentEntry {
@@ -458,6 +496,150 @@ impl ChannelRack {
     /// holding its own copy of `samples`.
     pub fn sample_for(&self, path: &str) -> Option<Arc<SampleBuffer>> {
         self.samples.get(path).cloned()
+    }
+
+    /// A channel's live record, for the Instrument window to read from —
+    /// `row.rs`'s own `render_row` already clones a `Channel` out of
+    /// `self.project` for the same reason (rendering needs a plain owned
+    /// value it can hold across the borrow of `self`).
+    pub fn channel(&self, channel_id: u32) -> Option<Channel> {
+        self.project.channels.items.iter().find(|c| c.id == channel_id).cloned()
+    }
+
+    /// Assigns Bloom (`crate::plugin::BLOOM_ID`) to a channel — the row
+    /// context menu's "Plugins → Bloom".
+    pub fn assign_bloom(&mut self, channel_id: u32, cx: &mut Context<Self>) {
+        if let Some(ch) = self.project.channels.items.iter_mut().find(|c| c.id == channel_id) {
+            plugin::assign_plugin(ch, plugin::BLOOM_ID);
+            // Only an empty name — a channel that already has one (its
+            // own sample's name, or a user rename) keeps it; this just
+            // turns Bloom on for whatever's already there. Needed either
+            // way: the row's own "Drop sample" placeholder
+            // (`row.rs::render_row`) reads `Channel::name`, not whether a
+            // plugin is assigned, so an empty-named channel with Bloom
+            // just turned on used to still show "Drop sample" even though
+            // it now has a sound.
+            if ch.name.is_empty() {
+                ch.name = "Bloom".to_string();
+            }
+        }
+        self.push_snapshot();
+        self.save();
+        cx.notify();
+    }
+
+    /// The row context menu's "Remove plugin".
+    pub fn remove_plugin(&mut self, channel_id: u32, cx: &mut Context<Self>) {
+        if let Some(ch) = self.project.channels.items.iter_mut().find(|c| c.id == channel_id) {
+            plugin::remove_plugin(ch);
+        }
+        self.push_snapshot();
+        self.save();
+        cx.notify();
+    }
+
+    /// Loads an `.sfz` preset onto a channel: assigns Bloom (if it isn't
+    /// already) and resets its envelope/filter/macros to the preset's own
+    /// values — ports Allodium-tauri's own `applyPreset()`. Every sample
+    /// the preset's regions reference is decoded and cached up front
+    /// (`cache_sample`, same decode-and-insert `assign_sample` already
+    /// does for a plain channel's own sample) so the audio engine's next
+    /// `push_snapshot` finds them all already in `self.samples` — a
+    /// region whose sample fails to decode just doesn't sound, logged by
+    /// `cache_sample`'s own error path, not a hard failure for the whole
+    /// preset.
+    pub fn apply_preset(&mut self, channel_id: u32, path: &str, cx: &mut Context<Self>) {
+        let Some(preset) = instrument::load_preset(path) else {
+            eprintln!("[channel rack] couldn't load preset '{path}'");
+            return;
+        };
+        for sample_path in instrument::presets_samples(&preset) {
+            if let Err(e) = self.cache_sample(std::path::Path::new(&sample_path)) {
+                eprintln!("[channel rack] preset '{path}': couldn't decode region sample '{sample_path}': {e}");
+            }
+        }
+        if let Some(ch) = self.project.channels.items.iter_mut().find(|c| c.id == channel_id) {
+            plugin::assign_plugin(ch, plugin::BLOOM_ID);
+            let mut settings = instrument::preset_defaults(&preset);
+            settings.enabled = true;
+            settings.preset_path = path.to_string();
+            ch.instrument = settings;
+            // Loading a preset is assigning new sound content, same as
+            // dropping a sample onto a channel (`assign_sample`) — that
+            // unconditionally renames to match too, even over a channel's
+            // existing custom name, since the old name describes sound
+            // that's no longer there.
+            ch.name = instrument::preset_name_from_path(path);
+        }
+        self.push_snapshot();
+        self.save();
+        cx.notify();
+    }
+
+    /// Bloom's own "Init" button: settings back to defaults (preset
+    /// removed), still switched on.
+    pub fn reset_instrument(&mut self, channel_id: u32, cx: &mut Context<Self>) {
+        if let Some(ch) = self.project.channels.items.iter_mut().find(|c| c.id == channel_id) {
+            ch.instrument = InstrumentSettings { enabled: true, ..Default::default() };
+        }
+        self.push_snapshot();
+        self.save();
+        cx.notify();
+    }
+
+    /// Every other Bloom control (power toggle, envelope/filter/tune/
+    /// macro knobs) funnels through here rather than each getting its own
+    /// near-identical method — same "one generic mutator" shape
+    /// `content_for` already is for pattern content.
+    pub fn update_instrument(&mut self, channel_id: u32, cx: &mut Context<Self>, f: impl FnOnce(&mut InstrumentSettings)) {
+        if let Some(ch) = self.project.channels.items.iter_mut().find(|c| c.id == channel_id) {
+            f(&mut ch.instrument);
+        }
+        self.push_snapshot();
+        self.save();
+        cx.notify();
+    }
+
+    /// Like `update_instrument`, but skips `save()` — every in-progress
+    /// tick of an Instrument-window dial drag
+    /// (`update_instrument_param_drag`) goes through this instead, same
+    /// "mutate + repaint live, write to disk once at drag-end" split
+    /// `channel_rack/drag.rs`'s own `ActiveDrag::Param` arm already uses
+    /// for the row's pan/volume dials — a continuous drag saving on every
+    /// single pixel of travel would be needless disk churn.
+    fn update_instrument_live(&mut self, channel_id: u32, cx: &mut Context<Self>, f: impl FnOnce(&mut InstrumentSettings)) {
+        if let Some(ch) = self.project.channels.items.iter_mut().find(|c| c.id == channel_id) {
+            f(&mut ch.instrument);
+        }
+        self.push_snapshot();
+        cx.notify();
+    }
+
+    /// Starts an Instrument-window dial drag — see
+    /// `instrument_drag`'s own doc comment for why this is a separate
+    /// mechanism from `begin_param_drag`.
+    pub fn begin_instrument_param_drag(&mut self, channel_id: u32, param: crate::instrument_window::InstrumentParam, start_mouse_y: f32) {
+        let start_value = self.channel(channel_id).map(|c| param.get(&c.instrument)).unwrap_or(param.default_value());
+        self.instrument_drag = Some(crate::instrument_window::InstrumentParamDrag { channel_id, param, start_mouse_y, start_value });
+    }
+
+    pub fn update_instrument_param_drag(&mut self, mouse_y: f32, cx: &mut Context<Self>) {
+        const SENSITIVITY: f32 = 150.0;
+        let Some(drag) = self.instrument_drag else { return };
+        let dy = drag.start_mouse_y - mouse_y;
+        let span = drag.param.max() - drag.param.min();
+        let new_value = (drag.start_value + (dy / SENSITIVITY) as f64 * span).clamp(drag.param.min(), drag.param.max());
+        self.update_instrument_live(drag.channel_id, cx, |inst| drag.param.set(inst, new_value));
+    }
+
+    pub fn end_instrument_param_drag(&mut self) {
+        if self.instrument_drag.take().is_some() {
+            self.save();
+        }
+    }
+
+    pub fn reset_instrument_param(&mut self, channel_id: u32, param: crate::instrument_window::InstrumentParam, cx: &mut Context<Self>) {
+        self.update_instrument(channel_id, cx, |inst| param.set(inst, param.default_value()));
     }
 
     pub fn toggle_play(&mut self, cx: &mut Context<Self>) {

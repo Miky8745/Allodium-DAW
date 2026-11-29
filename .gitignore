@@ -6,5 +6,6 @@ docs/brand/
 docs/mockups
 data/samples
 data/projects
-data/plugins
+data/plugins/*
+!data/plugins/bloom
 data/.last_project
