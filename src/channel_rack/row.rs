@@ -527,7 +527,6 @@ impl ChannelRack {
                 .into_any_element()
         } else {
             let rack_open = rack.clone();
-            let rack_dblclick = rack.clone();
             let rack_fill2 = rack.clone();
             let rack_fill4 = rack.clone();
             let rack_fill8 = rack.clone();
@@ -572,15 +571,16 @@ impl ChannelRack {
                 }))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, _, _| this.audition(id)))
                 // Double-click: opens the assigned plugin's own window
-                // (today, always Bloom — `instrument_window::open`) when
+                // (today, always Bloom — `ChannelRack::open_bloom_window`,
+                // which raises `PanelKind::Bloom(id)` via `AppShell`) when
                 // one is assigned, or the Piano Roll otherwise — ports
                 // Allodium-tauri's own "double-clicking the sample field
                 // opens the assigned plugin, or the Piano Roll when
                 // there is none."
-                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                .on_click(cx.listener(move |this, ev: &ClickEvent, _window, cx| {
                     if ev.click_count() >= 2 {
                         if has_plugin {
-                            crate::instrument_window::open(id, &rack_dblclick, window, cx);
+                            this.open_bloom_window(id, cx);
                         } else {
                             this.select_channel(id, cx);
                         }
@@ -594,9 +594,11 @@ impl ChannelRack {
                     .separator()
                     .item(PopupMenuItem::new("Plugins: Bloom").on_click({
                         let rack = rack_bloom.clone();
-                        move |_, window, cx: &mut App| {
-                            rack.update(cx, |r, cx| r.assign_bloom(id, cx));
-                            crate::instrument_window::open(id, &rack, window, cx);
+                        move |_, _window, cx: &mut App| {
+                            rack.update(cx, |r, cx| {
+                                r.assign_bloom(id, cx);
+                                r.open_bloom_window(id, cx);
+                            });
                         }
                     }))
                     .item(PopupMenuItem::new("Remove plugin").on_click({

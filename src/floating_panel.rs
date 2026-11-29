@@ -58,6 +58,11 @@ pub enum PanelKind {
     PianoRoll,
     Playlist,
     Mixer,
+    /// One of these per channel a Bloom window is open for — unlike the
+    /// other four (one singleton `Entity` each), there can be any number
+    /// open at once, keyed by `Channel::id`. See `shell.rs`'s
+    /// `PanelGeometries::bloom` for how its geometry is stored.
+    Bloom(u32),
 }
 
 impl PanelKind {
@@ -73,6 +78,7 @@ impl PanelKind {
             PanelKind::PianoRoll => IconName::Piano,
             PanelKind::Playlist => IconName::ListMusic,
             PanelKind::Mixer => IconName::SlidersVertical,
+            PanelKind::Bloom(_) => IconName::Flower2,
         }
     }
 
@@ -82,6 +88,7 @@ impl PanelKind {
             PanelKind::PianoRoll => "Piano Roll",
             PanelKind::Playlist => "Playlist",
             PanelKind::Mixer => "Mixer",
+            PanelKind::Bloom(_) => "Bloom",
         }
     }
 
@@ -97,6 +104,22 @@ impl PanelKind {
             PanelKind::PianoRoll => Hsla { h: 175.0 / 360.0, s: 0.50, l: 0.62, a: 1.0 }, // teal
             PanelKind::Playlist => Hsla { h: 335.0 / 360.0, s: 0.60, l: 0.68, a: 1.0 }, // rose
             PanelKind::Mixer => Hsla { h: 145.0 / 360.0, s: 0.40, l: 0.62, a: 1.0 }, // sage
+            PanelKind::Bloom(_) => crate::instrument_window::IDENTITY_COLOR,
+        }
+    }
+
+    /// A stable small integer for this panel's element ids — `kind as u8`
+    /// stopped compiling the moment `Bloom(u32)` made this enum
+    /// data-carrying (Rust only allows a fieldless enum's own
+    /// discriminant cast), and a `Bloom(channel_id)`'s own id needs to
+    /// vary by channel anyway so two Bloom panels' handles don't collide.
+    pub fn id_tag(self) -> usize {
+        match self {
+            PanelKind::ChannelRack => 0,
+            PanelKind::PianoRoll => 1,
+            PanelKind::Playlist => 2,
+            PanelKind::Mixer => 3,
+            PanelKind::Bloom(channel_id) => 4 + channel_id as usize,
         }
     }
 }
@@ -269,7 +292,7 @@ pub fn render_panel(
         .on_any_mouse_down(on_focus)
         .child(
             div()
-                .id(("panel-titlebar", kind as u8 as usize))
+                .id(("panel-titlebar", kind.id_tag()))
                 .h(TITLE_BAR_H)
                 .w_full()
                 .flex()
@@ -302,7 +325,7 @@ pub fn render_panel(
                 )
                 .child(
                     div()
-                        .id(("panel-maximize", kind as u8 as usize))
+                        .id(("panel-maximize", kind.id_tag()))
                         .w(px(18.0))
                         .h(px(18.0))
                         .flex()
@@ -317,7 +340,7 @@ pub fn render_panel(
                 )
                 .child(
                     div()
-                        .id(("panel-close", kind as u8 as usize))
+                        .id(("panel-close", kind.id_tag()))
                         .w(px(18.0))
                         .h(px(18.0))
                         .flex()
@@ -346,7 +369,7 @@ pub fn render_panel(
                     let on_resize_start = on_resize_start.clone();
                     let on_resize_release = on_resize_release.clone();
                     div()
-                        .id(("panel-resize-edge", kind as u8 as usize * 100 + edge_tag(edge)))
+                        .id(("panel-resize-edge", kind.id_tag() * 100 + edge_tag(edge)))
                         .absolute()
                         .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
                             on_resize_start(&(edge, ev.clone()), window, cx)
@@ -362,7 +385,7 @@ pub fn render_panel(
                     let on_resize_start = on_resize_start.clone();
                     let on_resize_release = on_resize_release.clone();
                     div()
-                        .id(("panel-resize-corner", kind as u8 as usize * 100 + edge_tag(edge)))
+                        .id(("panel-resize-corner", kind.id_tag() * 100 + edge_tag(edge)))
                         .absolute()
                         .w(RESIZE_HANDLE_SIZE)
                         .h(RESIZE_HANDLE_SIZE)

@@ -35,6 +35,16 @@ pub enum Envelope {
     /// `shaped_with_release` — ringing on past the note's own scheduled
     /// end rather than being squeezed inside it.
     Adsr { attack_frames: u64, decay_frames: u64, duration_frames: u64, sustain_level: f32, release_frames: u64 },
+    /// Bloom's own amp envelope, but for a live-held note (QWERTY/future
+    /// MIDI key-down) instead of a fixed-duration Piano-Roll one: ramps
+    /// through a real attack/decay stage same as `Adsr`, then holds at
+    /// `sustain_level` indefinitely rather than cutting to a release tail
+    /// at some pre-known `duration_frames` — `release_at` starts `None`
+    /// and stays that way until `release` (key-up) is called, same idiom
+    /// as `Sustained`. Unlike `Sustained`'s fixed `SUSTAIN_LEVEL`/
+    /// `DECAY_SECS`/`RELEASE_SECS`, every stage here comes from the
+    /// instrument's own `VoiceShape`.
+    AdsrSustained { attack_frames: u64, decay_frames: u64, sustain_level: f32, release_frames: u64, release_at: Option<u64> },
 }
 
 fn declick_frames(sample_rate: u32) -> u64 {
@@ -111,6 +121,19 @@ impl Envelope {
         }
     }
 
+    /// `attack`/`decay`/`release` in seconds, `sustain` `0..1` of peak —
+    /// same `instrument::VoiceShape` fields `adsr` reads, but for a note
+    /// with no pre-known length (see `AdsrSustained`'s own doc comment).
+    pub fn adsr_sustained(attack: f64, decay: f64, sustain: f64, release: f64, sample_rate: u32) -> Self {
+        Envelope::AdsrSustained {
+            attack_frames: (attack * sample_rate as f64).max(1.0) as u64,
+            decay_frames: (decay * sample_rate as f64) as u64,
+            sustain_level: sustain.clamp(0.0, 1.0) as f32,
+            release_frames: ((release * sample_rate as f64) as u64).max(1),
+            release_at: None,
+        }
+    }
+
     pub fn sustained(sample_rate: u32) -> Self {
         Envelope::Sustained {
             declick_frames: declick_frames(sample_rate),
@@ -125,10 +148,13 @@ impl Envelope {
     /// a stray duplicate key-up can't restart the fade). No-op on any
     /// other variant.
     pub fn release(&mut self, frame: u64) {
-        if let Envelope::Sustained { release_at, .. } = self {
-            if release_at.is_none() {
-                *release_at = Some(frame);
-            }
+        let release_at = match self {
+            Envelope::Sustained { release_at, .. } => release_at,
+            Envelope::AdsrSustained { release_at, .. } => release_at,
+            _ => return,
+        };
+        if release_at.is_none() {
+            *release_at = Some(frame);
         }
     }
 
@@ -138,6 +164,21 @@ impl Envelope {
             1.0 - t * (1.0 - SUSTAIN_LEVEL)
         } else {
             SUSTAIN_LEVEL
+        }
+    }
+
+    /// `AdsrSustained`'s own attack/decay ramp — same shape `Adsr`'s
+    /// `level_at` closure computes, pulled out here since `release` also
+    /// needs the level a note was at whenever key-up happened, possibly
+    /// mid-attack or mid-decay for a very short tap.
+    fn attack_decay_shape(frame: u64, attack_frames: u64, decay_frames: u64, sustain_level: f32) -> f32 {
+        if frame < attack_frames {
+            frame as f32 / attack_frames.max(1) as f32
+        } else if frame < attack_frames + decay_frames {
+            let t = (frame - attack_frames) as f32 / decay_frames.max(1) as f32;
+            1.0 + (sustain_level - 1.0) * t
+        } else {
+            sustain_level
         }
     }
 
@@ -200,6 +241,22 @@ impl Envelope {
                     let t = into_release as f32 / release_frames.max(1) as f32;
                     Some(level_at_release_start * (1.0 - t))
                 }
+            }
+            Envelope::AdsrSustained { attack_frames, decay_frames, sustain_level, release_frames, release_at } => {
+                let shape = match release_at {
+                    None => Self::attack_decay_shape(frame, attack_frames, decay_frames, sustain_level),
+                    Some(r) if frame < r => Self::attack_decay_shape(frame, attack_frames, decay_frames, sustain_level),
+                    Some(r) => {
+                        let level_at_release = Self::attack_decay_shape(r, attack_frames, decay_frames, sustain_level);
+                        let into_release = frame - r;
+                        if into_release >= release_frames {
+                            return None;
+                        }
+                        let t = into_release as f32 / release_frames.max(1) as f32;
+                        level_at_release * (1.0 - t)
+                    }
+                };
+                Some(shape)
             }
         }
     }
@@ -268,6 +325,23 @@ mod tests {
         assert!(env.gain_at(999).is_some()); // not released yet at this frame
         assert!(env.gain_at(1000).is_some()); // release just started
         assert!(env.gain_at(1000 + (RELEASE_SECS * 48000.0) as u64).is_none());
+    }
+
+    #[test]
+    fn adsr_sustained_holds_at_sustain_until_released() {
+        let env = Envelope::adsr_sustained(0.01, 0.01, 0.6, 0.05, 48000);
+        assert!(env.gain_at(0).is_some());
+        assert!(env.gain_at(1_000_000).is_some()); // held past attack+decay, way past
+    }
+
+    #[test]
+    fn adsr_sustained_releases_from_whatever_level_it_was_at() {
+        let mut env = Envelope::adsr_sustained(0.1, 0.05, 0.6, 0.05, 48000); // long attack
+        env.release(100); // key-up mid-attack, long before sustain is reached
+        let release_frames = (0.05 * 48000.0) as u64;
+        assert!(env.gain_at(99).is_some());
+        assert!(env.gain_at(100 + release_frames - 1).is_some());
+        assert!(env.gain_at(100 + release_frames).is_none());
     }
 
     #[test]

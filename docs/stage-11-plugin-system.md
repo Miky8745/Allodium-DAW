@@ -36,10 +36,11 @@ This rewrite ports that shape as closely as Rust's ownership model allows:
   (built per-snapshot by `build_instrument_voice_data`, itself gated on
   `plugin == BLOOM_ID && instrument.enabled`), instead of the plain-sample
   path every other channel still takes unchanged.
-- `src/instrument_window.rs` — Bloom's own window, as a `gpui::component::
-  dialog::Dialog` (same idiom `src/preferences.rs` already uses) rather than
-  a fifth draggable `floating_panel.rs` `PanelKind` — see that file's own
-  module doc for why a dialog was the right call here, not a corner cut.
+- `src/instrument_window.rs` — Bloom's own window, as an ordinary
+  `floating_panel.rs` panel (`PanelKind::Bloom(channel_id)`, draggable/
+  resizable/closable like Channel Rack/Piano Roll/Playlist/Mixer) rather
+  than an in-app dialog it originally shipped as — see the "Follow-up"
+  section below for why that changed.
 
 ## Zero new crate dependencies
 
@@ -108,10 +109,6 @@ decides when a voice actually ends. Covered by `audio::voice_loop_tests`.
 - **No macro-knob live-modulation readout, no `EnvelopeGraph` visualization,
   no preset-browser search** in the Instrument window — see
   `src/instrument_window.rs`'s own module doc.
-- **Bloom isn't wired into the QWERTY "typing keyboard to piano" live-note
-  path** (`AudioEngine::note_on`/`note_off` still always builds a plain
-  `Voice::new_live`). Piano-Roll/step notes (the common case) get the full
-  Bloom treatment; live preview doesn't yet.
 
 ## Bundled presets
 
@@ -185,12 +182,76 @@ Three things fixed/reworked after the first pass landed, all from using it:
   is actually assigned to — so a plugin-bearing channel reads as one at a
   glance in the rack, not just inside the dialog.
 
+## Follow-up: Bloom on the QWERTY "typing keyboard to piano" live-note path
+
+Previously a deliberate scope cut: `AudioEngine::note_on` always built a
+plain `Voice::new_live`, so a Bloom channel playing live (QWERTY key-down,
+or the Piano Roll's own click-to-preview, both funneling through
+`ChannelRack::live_note_on`) got no preset regions, no envelope/filter
+shaping — silence or the wrong thing entirely for a preset-only channel.
+
+Closed by giving a live note the same treatment a scheduled Piano-Roll
+note already gets, adapted for "no known end time":
+
+- `ChannelRack::live_note_on` now resolves a channel's `InstrumentVoiceData`
+  via `build_instrument_voice_data` (made `pub(crate)`, already used by
+  `build_snapshot`/`build_song_snapshot`) the same way `audition` already
+  resolves a preset for one-shot preview.
+- `EngineMessage::LiveNoteOn` and `AudioEngine::note_on` carry that
+  resolved instrument data (plus an now-optional plain sample, since a
+  preset-only channel has none) across to the audio thread.
+- `audio::mod`'s new `trigger_live_note` mirrors `trigger_instrument_note`'s
+  preset-regions-or-plain-sample branching and filter/gain resolution, but
+  with no fixed `duration_frames` to shape against — needing a new
+  `Envelope::AdsrSustained` (real attack/decay stage like `Adsr`, but holds
+  at `sustain_level` indefinitely until `LiveNoteOff` calls `release`,
+  which starts the release ramp from whatever level the note was actually
+  at — matters for a very short tap landing mid-attack).
+
+## Follow-up: Bloom as a real floating panel, and QWERTY focus routing
+
+Bloom originally shipped as a `gpui::component::dialog::Dialog` (see this
+doc's own prior revision) rather than a fifth `floating_panel.rs`
+`PanelKind` — deliberately, at the time, since a dialog needed no new
+z-order/geometry bookkeeping for a window that was assumed to only ever
+be open or closed. Converted to a real panel once that assumption stopped
+holding: a dialog can't be dragged/resized/moved out of the way like
+every other tool window in this app, and "which Bloom window is the user
+currently looking at" needed a real answer for QWERTY-typing routing
+(below) — which only the panel system's existing z-order already tracks.
+
+- `floating_panel::PanelKind` gained a data-carrying `Bloom(u32)` variant
+  (the channel it belongs to) — unlike the other four (one singleton
+  `Entity` each), any number of Bloom panels can be open at once. This
+  broke every `kind as u8` element-id cast in that module and `shell.rs`'s
+  `toggle_pill` (Rust only allows a fieldless enum's own discriminant
+  cast) — replaced with a new `PanelKind::id_tag()` method that also
+  folds in the channel id so two Bloom panels' handles never collide.
+- `shell.rs`'s `PanelGeometries` (previously one fixed field per panel)
+  gained a `bloom: HashMap<u32, PanelGeometry>` side table, since there's
+  no fixed slot to put a dynamic per-channel set of windows in.
+- Opening/raising a Bloom window from `channel_rack/row.rs`'s "Plugins"
+  menu or sample-box double-click now goes through a new
+  `ChannelRackEvent::OpenBloom(channel_id)`, relayed by `AppShell` into
+  `PanelKind::Bloom(channel_id)`'s own open+focus — the exact same
+  indirection `OpenPianoRoll` already used, for the same reason: only
+  `AppShell` owns panel z-order/open state.
+- `AudioEngine`'s QWERTY "typing keyboard to piano" handler
+  (`toolbar::on_qwerty_key_down`) now prefers a new `AppShell::
+  frontmost_bloom_channel()` (the single frontmost floating window, if
+  it's a Bloom one that's actually open) over `ChannelRack::
+  selected_channel_id()` — so typing with a Bloom window focused plays
+  *that* channel's sound, not whatever's merely selected in the Channel
+  Rack behind it. Falls back to the old selected-channel behavior
+  whenever no Bloom window is frontmost, unchanged.
+
 ## Confirmed
 
-`nix-shell --run "cargo build"`/`cargo test` clean — 44 tests (up from 24
-before this stage), including the new envelope-loop tests, the SFZ
-parser/region-select/voice-shape unit tests, the plugin-registry tests, and
-the bundled-preset parse-and-resolve test. Not yet confirmed by ear (this
+`nix-shell --run "cargo build"`/`cargo test` clean — 46 tests (up from 24
+before this stage), including the new envelope-loop tests, the
+`AdsrSustained` live-note envelope tests, the SFZ parser/region-select/
+voice-shape unit tests, the plugin-registry tests, and the bundled-preset
+parse-and-resolve test. Not yet confirmed by ear (this
 environment can't listen, per Stage 3's own note on that same limitation) —
 worth a real listening pass once the app is open: assign Bloom to a channel,
 load "Saw Lead" or "Analog Pad," and hold a long Piano-Roll note across the

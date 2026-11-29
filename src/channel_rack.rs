@@ -74,6 +74,11 @@ pub enum ChannelRackEvent {
     /// knows panel z-order/open state) needs its own signal to do that
     /// part.
     OpenPianoRoll,
+    /// A row's "Plugins" menu or sample-box double-click wants `channel_id`'s
+    /// Bloom window open and raised — only `AppShell` owns the floating-panel
+    /// z-order/geometry Bloom's window now lives in (`PanelKind::Bloom`), same
+    /// reasoning as `OpenPianoRoll`.
+    OpenBloom(u32),
 }
 
 impl EventEmitter<ChannelRackEvent> for ChannelRack {}
@@ -184,14 +189,35 @@ impl ChannelRack {
 
         let mut samples = std::collections::HashMap::new();
         for ch in &project.channels.items {
-            if ch.sample_path.is_empty() {
-                continue;
-            }
-            match audio::decode_sample(std::path::Path::new(&ch.sample_path)) {
-                Ok(buf) => {
-                    samples.insert(ch.sample_path.clone(), buf);
+            if !ch.sample_path.is_empty() {
+                match audio::decode_sample(std::path::Path::new(&ch.sample_path)) {
+                    Ok(buf) => {
+                        samples.insert(ch.sample_path.clone(), buf);
+                    }
+                    Err(e) => eprintln!("[channel rack] couldn't load '{}': {e}", ch.sample_path),
                 }
-                Err(e) => eprintln!("[channel rack] couldn't load '{}': {e}", ch.sample_path),
+            }
+            // A Bloom channel's preset region samples aren't `sample_path` —
+            // `apply_preset` caches them the moment a preset is picked, but
+            // that never runs again for a preset already saved from a prior
+            // session, so a project loaded fresh needs the same caching done
+            // here too, or every region hit silently finds nothing in
+            // `self.samples` (`build_instrument_voice_data`'s own doc
+            // comment) and the channel plays nothing at all.
+            if ch.plugin == plugin::BLOOM_ID && ch.instrument.enabled && !ch.instrument.preset_path.is_empty() {
+                if let Some(preset) = instrument::load_preset(&ch.instrument.preset_path) {
+                    for sample_path in instrument::presets_samples(&preset) {
+                        if samples.contains_key(&sample_path) {
+                            continue;
+                        }
+                        match audio::decode_sample(std::path::Path::new(&sample_path)) {
+                            Ok(buf) => {
+                                samples.insert(sample_path, buf);
+                            }
+                            Err(e) => eprintln!("[channel rack] couldn't load preset region sample '{sample_path}': {e}"),
+                        }
+                    }
+                }
             }
         }
 
@@ -342,13 +368,22 @@ impl ChannelRack {
     /// QWERTY keyboard-to-piano key-down, routed here (rather than
     /// straight from `AppShell` to `AudioEngine`) because it needs the
     /// selected channel's sample/volume/pan the same way `audition`
-    /// already does, plus `held_pitches` for the on-screen glow. A
-    /// no-op if there's no selected channel or its sample hasn't
-    /// loaded — matches `audition`'s own silent-fail shape.
+    /// already does, plus `held_pitches` for the on-screen glow. Resolves
+    /// a Bloom channel's own preset/settings the same way `audition` and
+    /// `build_snapshot` already do (`build_instrument_voice_data`), so a
+    /// held QWERTY note gets Bloom's envelope/filter/regions too instead
+    /// of only ever working for a plain-sample channel. A no-op if
+    /// there's neither a preset nor a plain sample to play — matches
+    /// `audition`'s own silent-fail shape.
     pub fn live_note_on(&mut self, channel_id: u32, pitch: i32, cx: &mut Context<Self>) {
         let Some(ch) = self.project.channels.items.iter().find(|c| c.id == channel_id) else { return };
-        let Some(sample) = self.samples.get(&ch.sample_path) else { return };
-        self.engine.note_on(pitch, sample.clone(), ch.volume as f32, ch.pan as f32);
+        let instrument = crate::audio::build_instrument_voice_data(ch, &self.samples);
+        let has_preset = instrument.as_ref().map(|i| i.preset.is_some()).unwrap_or(false);
+        let sample = if has_preset { None } else { self.samples.get(&ch.sample_path).cloned() };
+        if sample.is_none() && !has_preset {
+            return;
+        }
+        self.engine.note_on(pitch, sample, instrument, ch.volume as f32, ch.pan as f32);
         self.held_pitches.insert(pitch);
         cx.notify();
     }
@@ -526,6 +561,14 @@ impl ChannelRack {
         self.push_snapshot();
         self.save();
         cx.notify();
+    }
+
+    /// Opens (or raises, if already open behind another panel) `channel_id`'s
+    /// Bloom window — the row's "Plugins" menu and sample-box double-click.
+    /// Just relays an event: only `AppShell` owns the floating-panel
+    /// z-order/geometry Bloom's window lives in now, same as `OpenPianoRoll`.
+    pub fn open_bloom_window(&mut self, channel_id: u32, cx: &mut Context<Self>) {
+        cx.emit(ChannelRackEvent::OpenBloom(channel_id));
     }
 
     /// The row context menu's "Remove plugin".

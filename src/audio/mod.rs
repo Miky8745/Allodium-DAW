@@ -51,7 +51,7 @@ pub struct InstrumentVoiceData {
 /// itself from disk if one is set — a cheap, already-cached lookup after
 /// the first time, same cost `instrument::load_preset` already pays for
 /// the Instrument window's own preset browser.
-fn build_instrument_voice_data(ch: &Channel, samples: &HashMap<String, Arc<SampleBuffer>>) -> Option<InstrumentVoiceData> {
+pub(crate) fn build_instrument_voice_data(ch: &Channel, samples: &HashMap<String, Arc<SampleBuffer>>) -> Option<InstrumentVoiceData> {
     if ch.plugin != crate::plugin::BLOOM_ID || !ch.instrument.enabled {
         return None;
     }
@@ -798,6 +798,91 @@ fn trigger_instrument_note(
     }
 }
 
+/// `EngineMessage::LiveNoteOn`'s own voice-building — the live-note
+/// counterpart to `trigger_instrument_note`: same preset-regions-or-plain-
+/// sample branching and `instrument_shape`/filter/gain resolution, but
+/// `Envelope::adsr_sustained` (holds until `LiveNoteOff` releases it)
+/// instead of `Envelope::adsr`'s fixed `duration_frames`, and no `Note`/
+/// `ChannelVoiceData` to read velocity/pan/color from (a QWERTY key has
+/// none of those, so velocity is always full and pan is the channel's
+/// own base pan plus the instrument's own pan shape). `instrument: None`
+/// (no Bloom, or Bloom off) falls back to the pre-Bloom plain
+/// `Voice::new_live` unchanged. Every voice built here is tagged
+/// `live_pitch: Some(pitch)` so `LiveNoteOff`/a retrigger can find it,
+/// same as `Voice::new_live` already does for the plain-sample case.
+#[allow(clippy::too_many_arguments)]
+fn trigger_live_note(
+    pitch: i32,
+    sample: Option<Arc<SampleBuffer>>,
+    instrument: Option<InstrumentVoiceData>,
+    volume: f32,
+    pan: f32,
+    out_sample_rate: u32,
+    voices: &mut Vec<Voice>,
+    rand_state: &mut u64,
+) {
+    let Some(inst) = instrument else {
+        let Some(sample) = sample else { return };
+        voices.push(Voice::new_live(sample, pitch, volume, pan, out_sample_rate));
+        return;
+    };
+
+    let shape = instrument::instrument_shape(&inst.settings, inst.preset.as_deref());
+    let pan = (pan + shape.pan as f32).clamp(0.0, 1.0);
+    let filter = match shape.filter {
+        Some(f) if f.filter_type == instrument::FilterType::Lowpass => {
+            BiquadLowpass::new(f.cutoff as f32, resonance_db_to_q(f.resonance), out_sample_rate)
+        }
+        _ => BiquadLowpass::bypass(),
+    };
+    let gain_mul = 10f64.powf(shape.gain_db / 20.0) as f32;
+    let envelope_for = || Envelope::adsr_sustained(shape.attack, shape.decay, shape.sustain, shape.release, out_sample_rate);
+
+    match &inst.preset {
+        Some(preset) => {
+            let rand = instrument::xorshift_rand01(rand_state);
+            for hit in instrument::preset_hits(preset, pitch as f64, 1.0, &shape, rand) {
+                let Some(hit_sample) = inst.region_samples.get(&hit.path) else { continue };
+                let total_frames = hit_sample.frame_count();
+                let mut voice = Voice::new(
+                    hit_sample.clone(),
+                    hit.rate,
+                    volume * hit.gain as f32 * gain_mul,
+                    (pan + hit.pan as f32).clamp(0.0, 1.0),
+                    envelope_for(),
+                    out_sample_rate,
+                    0,
+                    0,
+                    0,
+                    filter.clone(),
+                    region_loop_range(&hit, total_frames),
+                );
+                voice.live_pitch = Some(pitch);
+                voices.push(voice);
+            }
+        }
+        None => {
+            let Some(sample) = sample else { return };
+            let hit = instrument::sample_hit(pitch_to_playback_rate(pitch), &shape);
+            let mut voice = Voice::new(
+                sample.clone(),
+                hit.rate,
+                volume * gain_mul,
+                pan,
+                envelope_for(),
+                out_sample_rate,
+                0,
+                0,
+                0,
+                filter,
+                Some((0, sample.frame_count())),
+            );
+            voice.live_pitch = Some(pitch);
+            voices.push(voice);
+        }
+    }
+}
+
 /// Synthesizes a short decaying sine-burst click for the metronome, rather
 /// than shipping/downloading a pre-recorded sample — the only sound this
 /// engine needs that isn't user-provided content. The decay is baked
@@ -1082,12 +1167,16 @@ enum EngineMessage {
     /// regardless of transport state.
     Preview { sample: Arc<SampleBuffer>, volume: f32, pan: f32 },
     /// A live-held note (QWERTY "typing keyboard to piano" key-down):
-    /// starts a `Voice::new_live` that sustains until the matching
-    /// `LiveNoteOff` arrives. Also releases any existing voice already
-    /// holding `pitch` first — only a defensive retrigger guard (the UI
-    /// side already ignores a key that's already down), not a path this
-    /// is expected to normally hit.
-    LiveNoteOn { pitch: i32, sample: Arc<SampleBuffer>, volume: f32, pan: f32 },
+    /// starts one or more voices (`trigger_live_note`) that sustain until
+    /// the matching `LiveNoteOff` arrives. `instrument` is `Some` when the
+    /// channel has Bloom on with a preset/shape to apply (resolved on the
+    /// UI thread, same `build_instrument_voice_data` a pattern/song
+    /// snapshot already uses); `sample` alone (no `instrument`) is the
+    /// pre-Bloom plain-sample path. Also releases any existing voice
+    /// already holding `pitch` first — only a defensive retrigger guard
+    /// (the UI side already ignores a key that's already down), not a
+    /// path this is expected to normally hit.
+    LiveNoteOn { pitch: i32, sample: Option<Arc<SampleBuffer>>, instrument: Option<InstrumentVoiceData>, volume: f32, pan: f32 },
     /// Key-up for a note started by `LiveNoteOn` — starts that voice's
     /// release stage rather than cutting it instantly.
     LiveNoteOff { pitch: i32 },
@@ -1310,13 +1399,13 @@ impl AudioEngine {
                             EngineMessage::Preview { sample, volume, pan } => {
                                 voices.push(Voice::new_plain(sample, 1.0, volume, pan, Envelope::ring(out_sample_rate), out_sample_rate, 0));
                             }
-                            EngineMessage::LiveNoteOn { pitch, sample, volume, pan } => {
+                            EngineMessage::LiveNoteOn { pitch, sample, instrument, volume, pan } => {
                                 for v in voices.iter_mut() {
                                     if v.live_pitch == Some(pitch) {
                                         v.envelope.release(v.frames_played);
                                     }
                                 }
-                                voices.push(Voice::new_live(sample, pitch, volume, pan, out_sample_rate));
+                                trigger_live_note(pitch, sample, instrument, volume, pan, out_sample_rate, &mut voices, &mut rand_state);
                             }
                             EngineMessage::LiveNoteOff { pitch } => {
                                 for v in voices.iter_mut() {
@@ -1649,9 +1738,13 @@ impl AudioEngine {
 
     /// QWERTY "typing keyboard to piano" (or future MIDI) key-down:
     /// starts a note at `pitch` that sustains until `note_off` with the
-    /// same `pitch` arrives.
-    pub fn note_on(&self, pitch: i32, sample: Arc<SampleBuffer>, volume: f32, pan: f32) {
-        let _ = self.sender.send(EngineMessage::LiveNoteOn { pitch, sample, volume, pan });
+    /// same `pitch` arrives. `instrument` carries a Bloom channel's
+    /// resolved preset/settings (`build_instrument_voice_data`, called by
+    /// the caller on the UI thread) so a live-held note gets the same
+    /// preset regions/envelope/filter shaping a Piano-Roll note already
+    /// does — `None` falls back to the plain-sample path.
+    pub fn note_on(&self, pitch: i32, sample: Option<Arc<SampleBuffer>>, instrument: Option<InstrumentVoiceData>, volume: f32, pan: f32) {
+        let _ = self.sender.send(EngineMessage::LiveNoteOn { pitch, sample, instrument, volume, pan });
     }
 
     /// Key-up for a note started by `note_on`.

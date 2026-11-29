@@ -47,7 +47,12 @@ impl PianoRoll {
             .read(cx)
             .channels()
             .iter()
-            .filter(|c| !c.sample_path.is_empty())
+            // A Bloom channel playing a preset has no `sample_path` of its
+            // own at all (`ChannelRack::audition`'s own doc comment covers
+            // why) — excluding it here hid every Bloom channel from the
+            // picker entirely, not just genuinely-empty "+ Channel"
+            // placeholders this filter was meant to hide.
+            .filter(|c| !c.sample_path.is_empty() || (c.plugin == crate::plugin::BLOOM_ID && c.instrument.enabled))
             .map(|c| (c.id, c.name.clone()))
             .collect();
         let current_label =

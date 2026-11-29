@@ -609,7 +609,18 @@ impl AppShell {
         }
         const BASE_PITCH: i32 = 60; // C5, this engine's unshifted reference (see audio::pitch)
         let pitch = (BASE_PITCH + self.toolbar.typing_keyboard_octave * 12 + offset).clamp(0, 127);
-        let Some(channel_id) = self.channel_rack.read(cx).selected_channel_id() else { return };
+        // A focused Bloom window (`PanelKind::Bloom`, the single frontmost
+        // floating window) plays the sound it's actually showing, not
+        // whatever channel happens to be selected in the Channel Rack
+        // behind it — falls back to the rack's own selection otherwise,
+        // the pre-Bloom-panel behavior.
+        let channel_id = match self.frontmost_bloom_channel() {
+            Some(id) => id,
+            None => match self.channel_rack.read(cx).selected_channel_id() {
+                Some(id) => id,
+                None => return,
+            },
+        };
         self.qwerty_down.insert(key.to_string(), pitch);
         self.channel_rack.update(cx, |cr, cx| cr.live_note_on(channel_id, pitch, cx));
     }

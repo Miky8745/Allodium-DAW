@@ -33,6 +33,20 @@ struct PanelGeometries {
     piano_roll: PanelGeometry,
     playlist: PanelGeometry,
     mixer: PanelGeometry,
+    /// One entry per channel a Bloom window has ever been opened for —
+    /// unlike the four singleton fields above, there's no fixed slot to
+    /// put this in. Inserted (with `default_bloom_geometry`) the first
+    /// time a channel's Bloom window opens, then kept around (even once
+    /// closed) so re-opening remembers where the user left it.
+    bloom: std::collections::HashMap<u32, PanelGeometry>,
+}
+
+/// Where a freshly opened Bloom window starts — roughly the old dialog's
+/// own fixed `720`-wide shape, tall enough for the envelope/filter/macro
+/// sections plus the presets sidebar without scrolling on a typical
+/// window size.
+fn default_bloom_geometry() -> PanelGeometry {
+    PanelGeometry { position: point(px(120.0), px(80.0)), size: size(px(720.0), px(560.0)), open: true, maximized: false, pre_maximize: None }
 }
 
 impl PanelGeometries {
@@ -42,6 +56,7 @@ impl PanelGeometries {
             PanelKind::PianoRoll => self.piano_roll,
             PanelKind::Playlist => self.playlist,
             PanelKind::Mixer => self.mixer,
+            PanelKind::Bloom(channel_id) => self.bloom.get(&channel_id).copied().unwrap_or_else(default_bloom_geometry),
         }
     }
 
@@ -51,6 +66,7 @@ impl PanelGeometries {
             PanelKind::PianoRoll => &mut self.piano_roll,
             PanelKind::Playlist => &mut self.playlist,
             PanelKind::Mixer => &mut self.mixer,
+            PanelKind::Bloom(channel_id) => self.bloom.entry(channel_id).or_insert_with(default_bloom_geometry),
         }
     }
 }
@@ -76,6 +92,7 @@ impl Default for PanelGeometries {
             piano_roll: maximized_geo(16.0, 292.0, 860.0, 270.0),
             playlist: maximized_geo(16.0, 578.0, 860.0, 220.0),
             mixer: geo(892.0, 16.0, 380.0, 500.0),
+            bloom: std::collections::HashMap::new(),
         }
     }
 }
@@ -148,6 +165,11 @@ impl AppShell {
             crate::channel_rack::ChannelRackEvent::OpenPianoRoll => {
                 this.geometry.get_mut(PanelKind::PianoRoll).open = true;
                 this.focus_panel(PanelKind::PianoRoll, cx);
+            }
+            crate::channel_rack::ChannelRackEvent::OpenBloom(channel_id) => {
+                let kind = PanelKind::Bloom(*channel_id);
+                this.geometry.get_mut(kind).open = true;
+                this.focus_panel(kind, cx);
             }
         })
         .detach();
@@ -287,6 +309,20 @@ impl AppShell {
 
     fn is_frontmost(&self, kind: PanelKind) -> bool {
         self.z_order.last() == Some(&kind)
+    }
+
+    /// The channel whose Bloom window is the single frontmost floating
+    /// window right now, if any and if it's actually open (closing a
+    /// panel doesn't drop it out of `z_order`, just marks it not-open —
+    /// see `PanelGeometries::bloom`'s own doc comment). `on_qwerty_key_down`
+    /// (`toolbar.rs`) prefers this over `ChannelRack::selected_channel_id`
+    /// so a focused Bloom window plays the sound it's actually showing,
+    /// not whatever channel happens to be selected in the rack behind it.
+    pub(crate) fn frontmost_bloom_channel(&self) -> Option<u32> {
+        match self.z_order.last() {
+            Some(&PanelKind::Bloom(channel_id)) if self.geometry.get(PanelKind::Bloom(channel_id)).open => Some(channel_id),
+            _ => None,
+        }
     }
 
     fn focus_panel(&mut self, kind: PanelKind, cx: &mut Context<Self>) {
@@ -453,7 +489,7 @@ impl AppShell {
         let open = self.geometry.get(kind).open;
         let frontmost = open && self.is_frontmost(kind);
         let mut pill = div()
-            .id(("panel-toggle", kind as u8 as usize))
+            .id(("panel-toggle", kind.id_tag()))
             .w(px(34.0))
             .h(px(34.0))
             .rounded(theme::RADIUS_SM)
@@ -520,10 +556,25 @@ impl Render for AppShell {
             if !geo.open {
                 continue;
             }
+            // A Bloom window stays in `z_order`/`geometry.bloom` even once
+            // its channel's plugin is removed (`ChannelRack::remove_plugin`
+            // doesn't know about panels at all, same indirection as
+            // everything else in this module) — skip rendering it rather
+            // than showing stale controls for a channel that no longer has
+            // Bloom on.
+            if let PanelKind::Bloom(channel_id) = kind {
+                if !self.channel_rack.read(cx).channel(channel_id).map(|c| c.plugin == crate::plugin::BLOOM_ID).unwrap_or(false) {
+                    continue;
+                }
+            }
             let focused = self.is_frontmost(kind);
             let dragging_this = self.drag.map(|d| d.panel == kind).unwrap_or(false);
             let title = match kind {
                 PanelKind::PianoRoll => piano_roll_title.clone(),
+                PanelKind::Bloom(channel_id) => {
+                    let name = self.channel_rack.read(cx).channel(channel_id).map(|c| c.name).unwrap_or_default();
+                    if name.is_empty() { "Bloom".to_string() } else { format!("Bloom — {name}") }
+                }
                 other => other.label().to_string(),
             };
             let body: gpui::AnyElement = match kind {
@@ -531,6 +582,7 @@ impl Render for AppShell {
                 PanelKind::PianoRoll => self.piano_roll.clone().into_any_element(),
                 PanelKind::Playlist => self.playlist.clone().into_any_element(),
                 PanelKind::Mixer => self.mixer.clone().into_any_element(),
+                PanelKind::Bloom(channel_id) => crate::instrument_window::render(channel_id, &self.channel_rack, cx).into_any_element(),
             };
             workspace = workspace.child(floating_panel::render_panel(
                 kind,

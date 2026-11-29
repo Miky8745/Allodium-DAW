@@ -1,12 +1,16 @@
 //! Bloom's own floating window — ported from Allodium-tauri's
-//! `InstrumentWindow.svelte`, but as an in-app dialog
-//! (`gpui::component::dialog::Dialog`, same idiom `src/preferences.rs`
-//! already uses) rather than a draggable/resizable `floating_panel.rs`
-//! panel: adding a fifth `PanelKind` would mean touching that module,
-//! `shell.rs`'s geometry/z-order bookkeeping and the toolbar's panel
-//! pills for a window that — unlike Channel Rack/Piano Roll/Playlist/
-//! Mixer — only ever needs to be open or closed, never dragged around
-//! mid-session. See `docs/stage-11-plugin-system.md`.
+//! `InstrumentWindow.svelte`, as an ordinary `floating_panel.rs` panel
+//! (`PanelKind::Bloom(channel_id)`) rather than an in-app dialog: a dialog
+//! couldn't be dragged/resized/multiple-at-once the way every other
+//! instrument-ish window in this app can, and the QWERTY typing-keyboard
+//! routing wants a real notion of "this Bloom window is focused" that
+//! only the panel system's z-order already tracks (see `shell.rs`'s
+//! `frontmost_bloom_channel`). `AppShell` owns opening/raising it
+//! (`ChannelRack::open_bloom_window` just emits `ChannelRackEvent::
+//! OpenBloom`, same indirection `OpenPianoRoll` already uses) — this
+//! module only renders the panel's *body* (`render`, below); its
+//! chrome/dragging/geometry all come from `floating_panel::render_panel`
+//! like the other four panels. See `docs/stage-11-plugin-system.md`.
 //!
 //! Every numeric knob here is the same `widgets::dial` rotary control the
 //! Channel Rack's own pan/volume knobs use (drag to change, double-click
@@ -15,11 +19,10 @@
 //! visual language as the rest of the app, not a settings form bolted on
 //! next to it. Dragging one needs its own drag-tracking slot on
 //! `ChannelRack` (`InstrumentParamDrag`, below) separate from
-//! `channel_rack/drag.rs`'s `ActiveDrag`: that one only ever fires from
-//! mouse events bubbling through `ChannelRack`'s own `Render` tree, and
-//! this dialog is a window-level overlay GPUI's dialog layer renders
-//! outside that tree entirely — so this module wires its own mouse-move/
-//! up handlers directly on the dialog's own root div instead.
+//! `channel_rack/drag.rs`'s `ActiveDrag`, which only ever fires from
+//! mouse events bubbling through *that* panel's own body — Bloom's own
+//! dials live in a different panel body entirely, so they need their own
+//! slot regardless of which chrome renders around them.
 //!
 //! Deliberately simplified versus the original's own `InstrumentPanel.svelte`
 //! (noted, not silently dropped): no preset-browser search/rescan, no
@@ -29,7 +32,7 @@
 use gpui::assets::IconName;
 use gpui::component::button::{Button, ButtonVariants, Toggle, ToggleGroup, ToggleVariants};
 use gpui::component::scroll::ScrollableElement;
-use gpui::component::{Icon, Sizable, WindowExt};
+use gpui::component::{Icon, Sizable};
 use gpui::{
     App, ClickEvent, Div, Entity, Hsla, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Styled, Window, div,
     prelude::*, px,
@@ -45,15 +48,6 @@ use crate::widgets::dial;
 /// (`channel_rack/row.rs`'s sample-box tint + `Flower2` icon), mirroring
 /// `file_browser::IDENTITY_COLOR`'s own per-panel-identity convention.
 pub const IDENTITY_COLOR: Hsla = Hsla { h: 132.0 / 360.0, s: 0.45, l: 0.58, a: 1.0 };
-
-/// Opens (or re-raises — dialogs here just stack, matching Preferences'
-/// own behavior) the dialog for `channel_id`'s Bloom settings. Called
-/// from `channel_rack::row`'s "Plugins" menu and the sample box's
-/// double-click.
-pub fn open(channel_id: u32, rack: &Entity<ChannelRack>, window: &mut Window, cx: &mut App) {
-    let rack = rack.clone();
-    window.open_dialog(cx, move |dialog, _, cx| dialog.title("Bloom").w(px(720.0)).child(render(channel_id, &rack, cx)));
-}
 
 /// Every param this window's dials can touch — mirrors
 /// `channel_rack/drag.rs`'s own `ParamKind` (channel pan/volume), just
@@ -453,10 +447,13 @@ pub fn render(channel_id: u32, rack: &Entity<ChannelRack>, cx: &mut App) -> impl
         );
 
     div()
-        .id("bloom-dialog")
+        .id("bloom-panel")
         .flex()
         .flex_col()
         .gap_3()
+        .p_3()
+        .size_full()
+        .overflow_y_scrollbar()
         .on_mouse_move({
             let rack = rack.clone();
             move |ev: &MouseMoveEvent, _, cx| {
