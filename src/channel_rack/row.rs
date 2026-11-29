@@ -30,7 +30,7 @@ fn next_note_id(notes: &[Note]) -> u32 {
 /// `render_piano_preview`'s `CELL_W` so a piano-roll-authored channel's
 /// mini preview still lines up step-for-step with a real step row above/
 /// below it in the same rack.
-const STEP_CELL_W: f32 = 10.0;
+const STEP_CELL_W: f32 = 20.0;
 
 /// Whether a step-shaped note (the step sequencer's own domain: fixed
 /// pitch, exactly one step long) sits at `step` — used both to light up

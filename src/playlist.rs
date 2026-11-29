@@ -48,7 +48,7 @@ const TITLE_H: f32 = 14.0;
 /// store, since there's no per-track behavior yet beyond visual lanes").
 const TRACK_COUNT: u32 = 8;
 const BAR_COUNT: u32 = 64;
-const BEAT_W: f32 = 40.0;
+const BEAT_W: f32 = 20.0;
 const ROW_H: f32 = 40.0;
 const TRACK_PANEL_W: f32 = 76.0;
 /// The timebar above the grid, numbering each bar.
