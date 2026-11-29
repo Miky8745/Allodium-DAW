@@ -327,10 +327,10 @@ impl Render for PianoRoll {
             .child(
                 canvas(
                     move |_, _, _| {},
-                    move |bounds, _, window, _| {
+                    move |bounds, _, window, cx| {
                         grid_origin.set(bounds.origin);
                         grid_size.set(bounds.size);
-                        paint::paint_grid(window, bounds, scroll_x, scroll_y, &notes, &selected, &background_notes, &dying, current_step);
+                        paint::paint_grid(window, cx, bounds, scroll_x, scroll_y, &notes, &selected, &background_notes, &dying, current_step);
                     },
                 )
                 .size_full(),

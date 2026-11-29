@@ -245,6 +245,14 @@ pub fn secondary_text() -> Hsla {
     active_palette().secondary_text()
 }
 
+/// Picks near-black or near-white (at `bg`'s own hue/saturation, dimmed)
+/// depending on `bg`'s lightness, so a label stays readable against any
+/// fill color — including per-note custom colors, which `accent_text()`
+/// (tied to the fixed palette accent) can't account for.
+pub fn contrasting_text(bg: Hsla) -> Hsla {
+    if bg.l > 0.6 { Hsla { s: bg.s * 0.5, l: bg.l * 0.11, a: 1.0, ..bg } } else { Hsla { s: bg.s * 0.3, l: 0.5 + bg.l * 0.4, a: 1.0, ..bg } }
+}
+
 // Semantic (unchanged genre conventions, reserved for real metering).
 pub const METER_GREEN: Hsla = Hsla { h: 120.0 / 360.0, s: 0.6, l: 0.45, a: 1.0 };
 pub const METER_YELLOW: Hsla = Hsla { h: 50.0 / 360.0, s: 0.85, l: 0.55, a: 1.0 };

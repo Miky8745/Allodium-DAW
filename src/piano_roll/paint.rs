@@ -7,7 +7,8 @@
 use std::collections::HashSet;
 
 use gpui::{
-    Hsla, IntoElement, ParentElement, Point, Styled, Window, div, linear_color_stop, linear_gradient, point, prelude::*, px, quad, size,
+    App, Hsla, IntoElement, ParentElement, Point, Styled, TextAlign, TextRun, Window, div, linear_color_stop, linear_gradient, point,
+    prelude::*, px, quad, size,
 };
 
 use crate::project::Note;
@@ -17,8 +18,16 @@ use super::{KEY_H, PITCH_COUNT, STEP_W, pitch_to_y, step_to_x};
 
 const KEY_COL_W: f32 = 56.0;
 
+const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+
 fn is_black_key(pitch: i32) -> bool {
     matches!(pitch.rem_euclid(12), 1 | 3 | 6 | 8 | 10)
+}
+
+/// MIDI pitch to a display name like `C#4`, ported from `Allodium-tauri`'s
+/// `pitch.ts`'s `pitchName`.
+fn pitch_to_name(pitch: i32) -> String {
+    format!("{}{}", NOTE_NAMES[pitch.rem_euclid(12) as usize], pitch.div_euclid(12))
 }
 
 /// A fixed-width sidebar to the grid's left: white/black/C-row banding
@@ -103,8 +112,10 @@ pub(super) fn piano_keys(scroll_y: f32, held: &HashSet<i32>) -> impl IntoElement
 /// rows/columns/notes intersecting `bounds` (the viewport) are ever turned
 /// into draw calls - this is the hand-built virtualization, ported from
 /// `Allodium-GPUI-test/src/grid.rs`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_grid(
     window: &mut Window,
+    cx: &mut App,
     bounds: gpui::Bounds<gpui::Pixels>,
     scroll_x: f32,
     scroll_y: f32,
@@ -200,6 +211,13 @@ pub(super) fn paint_grid(
         let note_color = if selected.is_empty() || is_selected { base_color } else { base_color.alpha(0.4) };
         let (border_width, border_color) = if is_selected { (1.5, theme::MAIN_TEXT) } else { (0.0, gpui::transparent_black()) };
         paint_note(window, origin, scroll_x, scroll_y, note, note_color, 1.0, border_width, border_color);
+        // Pitch label: only on the focused channel's own real notes, never
+        // the dimmed ghost notes from other channels or the fading
+        // dying-note flash, and never in the zoomed-out previews
+        // (`scroll::render_overview`, `channel_rack/row.rs`'s mini piano
+        // roll) which stay unlabeled since there's no room to read text at
+        // that scale anyway.
+        paint_note_label(window, cx, origin, scroll_x, scroll_y, note, note_color);
     }
 
     // Dying notes: a brief flash that fades and shrinks slightly.
@@ -251,4 +269,30 @@ fn paint_note(
         border_color,
         Default::default(),
     ));
+}
+
+const LABEL_FONT_SIZE: f32 = 9.0;
+const LABEL_PAD: f32 = 3.0;
+
+/// Draws a note's pitch name (`C#4`, ...) inside its rect, skipped entirely
+/// once the note is too narrow for the label to fit without spilling into
+/// whatever's drawn next to it. `fill_color` is the note's own rendered
+/// color (not a fixed token) so the label picks a contrasting shade
+/// instead of going illegible against light/custom note colors.
+fn paint_note_label(window: &mut Window, cx: &mut App, origin: Point<gpui::Pixels>, scroll_x: f32, scroll_y: f32, note: &Note, fill_color: Hsla) {
+    let note_w = (note.length as f32 * STEP_W - 1.0).max(1.0);
+    if note_w < LABEL_PAD * 2.0 + 10.0 {
+        return;
+    }
+
+    let text = pitch_to_name(note.pitch);
+    let run = TextRun { len: text.len(), font: window.text_style().font(), color: theme::contrasting_text(fill_color), background_color: None, underline: None, strikethrough: None };
+    let shaped = window.text_system().shape_line(text.into(), px(LABEL_FONT_SIZE), &[run], None);
+    if f32::from(shaped.width()) + LABEL_PAD * 2.0 > note_w {
+        return;
+    }
+
+    let x = origin.x + px(step_to_x(note.start) - scroll_x + 0.5 + LABEL_PAD);
+    let y = origin.y + px(pitch_to_y(note.pitch) - scroll_y + 0.5 + (KEY_H - LABEL_FONT_SIZE) / 2.0);
+    let _ = shaped.paint(point(x, y), px(LABEL_FONT_SIZE), TextAlign::Left, None, window, cx);
 }
