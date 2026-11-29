@@ -286,6 +286,12 @@ impl PianoRoll {
                                 anchor_initial_pitch: pitch,
                                 initial_positions: vec![(note_id, step, pitch)],
                             };
+                            // Placing a brand-new note is the same "hear
+                            // what you're doing" gesture as grabbing an
+                            // existing one — sound it and light its key
+                            // immediately rather than only on the first
+                            // drag-move.
+                            self.begin_live_preview(channel_id, pitch, cx);
                         }
                     }
                     self.commit_live(channel_id, cx);
@@ -300,7 +306,7 @@ impl PianoRoll {
         let (step, pitch) = self.pointer_to_grid(ev.position);
 
         match self.drag.clone() {
-            DragMode::Moving { grab_offset_steps, grab_offset_pitch, anchor_initial_start, anchor_initial_pitch, initial_positions, .. } => {
+            DragMode::Moving { anchor_note_id, grab_offset_steps, grab_offset_pitch, anchor_initial_start, anchor_initial_pitch, initial_positions } => {
                 // Every moving note (the whole selection, for a group
                 // drag) carries the anchor's total displacement since
                 // mousedown, applied to *that note's own* starting
@@ -310,11 +316,25 @@ impl PianoRoll {
                 let new_anchor_pitch = pitch - grab_offset_pitch;
                 let delta_step = new_anchor_start - anchor_initial_start;
                 let delta_pitch = new_anchor_pitch - anchor_initial_pitch;
+                let mut moved_anchor_pitch = None;
                 for (note_id, orig_start, orig_pitch) in initial_positions {
                     if let Some(note) = self.notes.iter_mut().find(|n| n.id == note_id) {
                         let max_start = (self.pattern_length_steps as f64 - note.length).max(0.0);
                         note.start = (orig_start + delta_step).clamp(0.0, max_start);
                         note.pitch = (orig_pitch + delta_pitch).clamp(0, 127);
+                        if note_id == anchor_note_id {
+                            moved_anchor_pitch = Some(note.pitch);
+                        }
+                    }
+                }
+                // Re-sound only when the drag actually carried the note
+                // to a different pitch (a whole-semitone step on the
+                // grid) — not on every sub-pixel mouse-move tick, which
+                // would otherwise retrigger the same note dozens of
+                // times for one real movement.
+                if let Some(new_pitch) = moved_anchor_pitch {
+                    if self.live_preview_pitch != Some(new_pitch) {
+                        self.begin_live_preview(channel_id, new_pitch, cx);
                     }
                 }
                 self.commit_live(channel_id, cx);
