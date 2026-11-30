@@ -74,3 +74,10 @@ Read, in this order, before writing any code:
 - Periodically re-run the same stress test that validated the prototype
   (scroll + drag + delete while audio plays, watching for steady fps and
   no audio glitches) as real UI and audio land — not just once at the end.
+- **File size cap: no source file over ~1000-1200 lines** without a good
+  reason (e.g. a single cohesive match/state machine that doesn't split
+  cleanly). When a file is approaching the cap, split it into a module
+  directory (`foo.rs` -> `foo/mod.rs` + `foo/*.rs`) along natural
+  boundaries (e.g. `row.rs`, `interaction.rs`, `scroll.rs` as already done
+  for `channel_rack/` and `piano_roll/`) rather than letting it keep
+  growing.

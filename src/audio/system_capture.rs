@@ -39,7 +39,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use super::MeterState;
+use super::meter::MeterState;
 
 const RATE: u32 = 44_100;
 const CHANNELS: usize = 2;
