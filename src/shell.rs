@@ -41,12 +41,13 @@ struct PanelGeometries {
     bloom: std::collections::HashMap<u32, PanelGeometry>,
 }
 
-/// Where a freshly opened Bloom window starts — roughly the old dialog's
-/// own fixed `720`-wide shape, tall enough for the envelope/filter/macro
-/// sections plus the presets sidebar without scrolling on a typical
-/// window size.
+/// Where a freshly opened Bloom window starts — tall/wide enough for the
+/// browser bar, envelope graph, shape strip, and mods grid plus the
+/// presets sidebar without scrolling on a typical window size. Bumped
+/// from the original dialog-era `720x560` once the browser bar and
+/// envelope graph gave the panel more to show by default.
 fn default_bloom_geometry() -> PanelGeometry {
-    PanelGeometry { position: point(px(120.0), px(80.0)), size: size(px(720.0), px(560.0)), open: true, maximized: false, pre_maximize: None }
+    PanelGeometry { position: point(px(120.0), px(80.0)), size: size(px(780.0), px(680.0)), open: true, maximized: false, pre_maximize: None }
 }
 
 impl PanelGeometries {
@@ -582,7 +583,7 @@ impl Render for AppShell {
                 PanelKind::PianoRoll => self.piano_roll.clone().into_any_element(),
                 PanelKind::Playlist => self.playlist.clone().into_any_element(),
                 PanelKind::Mixer => self.mixer.clone().into_any_element(),
-                PanelKind::Bloom(channel_id) => crate::instrument_window::render(channel_id, &self.channel_rack, cx).into_any_element(),
+                PanelKind::Bloom(channel_id) => crate::instrument_window::render(channel_id, &self.channel_rack, window, cx).into_any_element(),
             };
             workspace = workspace.child(floating_panel::render_panel(
                 kind,

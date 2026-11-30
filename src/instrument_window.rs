@@ -25,9 +25,9 @@
 //! slot regardless of which chrome renders around them.
 //!
 //! Deliberately simplified versus the original's own `InstrumentPanel.svelte`
-//! (noted, not silently dropped): no preset-browser search/rescan, no
-//! `EnvelopeGraph` visualization, macro knobs show their preset-provided
-//! label but not its live modulation amount.
+//! (noted, not silently dropped): no preset-browser rescan button, macro
+//! knobs show their preset-provided label but not its live modulation
+//! amount.
 //!
 //! Browsing is now primarily a name-plate with prev/next arrows
 //! (`preset_nav`) that cycles every preset regardless of category, plus a
@@ -35,13 +35,23 @@
 //! that category's first preset — the always-visible list from the first
 //! pass (`preset_list_div`, still here) is secondary now, collapsed by
 //! default behind a "Browse" toggle (`ChannelRack::bloom_browser_collapsed`)
-//! rather than permanently occupying a sidebar. The envelope and filter
-//! knobs that used to live in two separate boxed sections are now one flat
-//! "Shape" strip, closer to how a single-screen instrument reads at a
-//! glance than two stacked panels.
+//! rather than permanently occupying a sidebar, and filterable by a search
+//! box (`ChannelRack::bloom_search_input`, one `InputState` per channel
+//! since several Bloom windows can be open at once) now that the bundled
+//! preset count makes scrolling the whole list impractical. The envelope
+//! and filter knobs that used to live in two separate boxed sections are
+//! one flat "Shape" strip, and a small `LineChart` (`envelope_curve`)
+//! previews the amp envelope's actual resolved shape — attack/decay/
+//! sustain/release after live macro modulation, same values the audio
+//! engine's own `instrument::instrument_shape` computes — right below it.
+//! Every row that can run wider than the panel (`category_tabs`, the
+//! "Shape" knob strip, the sidebar-plus-knobs row) wraps or scrolls in its
+//! own lane instead of clipping when the panel is resized narrow.
 
 use gpui::assets::IconName;
 use gpui::component::button::{Button, ButtonVariants, Toggle, ToggleGroup, ToggleVariants};
+use gpui::component::chart::LineChart;
+use gpui::component::input::{Input, InputState};
 use gpui::component::scroll::ScrollableElement;
 use gpui::component::{Icon, Sizable};
 use gpui::{
@@ -80,6 +90,45 @@ fn category_icon(category: &str) -> IconName {
         "Keys" => IconName::Piano,
         _ => IconName::Music,
     }
+}
+
+/// Shape points for a small amp-envelope preview (`envelope_graph`,
+/// below): `(time label, gain 0..1)` pairs tracing attack → decay →
+/// sustain (held for a fixed-width plateau, since nothing here knows how
+/// long a note is actually held) → release. Stage widths use `ln(1+ms)`,
+/// not literal seconds, so a 1ms attack next to a 2s release both stay
+/// visible rather than the fast stage collapsing to a sliver — same
+/// compromise most hardware/softsynth envelope displays make, this isn't
+/// meant to be a literal timeline.
+const ENVELOPE_POINTS: usize = 48;
+const ENVELOPE_SUSTAIN_WIDTH: f64 = 1.4;
+
+fn envelope_curve(attack: f64, decay: f64, sustain: f64, release: f64) -> Vec<(String, f64)> {
+    let stage_width = |secs: f64| (1.0 + (secs * 1000.0).max(0.0)).ln() + 0.3;
+    let (wa, wd, ws, wr) = (stage_width(attack), stage_width(decay), ENVELOPE_SUSTAIN_WIDTH, stage_width(release));
+    let total = wa + wd + ws + wr;
+    let sustain = sustain.clamp(0.0, 1.0);
+
+    let gain_at = |t: f64| -> f64 {
+        if t < wa {
+            t / wa.max(1e-9)
+        } else if t < wa + wd {
+            let into = (t - wa) / wd.max(1e-9);
+            1.0 + (sustain - 1.0) * into
+        } else if t < wa + wd + ws {
+            sustain
+        } else {
+            let into = (t - wa - wd - ws) / wr.max(1e-9);
+            sustain * (1.0 - into).max(0.0)
+        }
+    };
+
+    (0..=ENVELOPE_POINTS)
+        .map(|i| {
+            let t = total * i as f64 / ENVELOPE_POINTS as f64;
+            (i.to_string(), gain_at(t))
+        })
+        .collect()
 }
 
 /// Every param this window's dials can touch — mirrors
@@ -265,7 +314,7 @@ fn section(title: &'static str) -> Div {
         )
 }
 
-pub fn render(channel_id: u32, rack: &Entity<ChannelRack>, cx: &mut App) -> impl IntoElement {
+pub fn render(channel_id: u32, rack: &Entity<ChannelRack>, window: &mut Window, cx: &mut App) -> impl IntoElement {
     let Some(ch) = rack.read(cx).channel(channel_id) else {
         return div().p_4().child("Channel no longer exists.").into_any_element();
     };
@@ -348,20 +397,28 @@ pub fn render(channel_id: u32, rack: &Entity<ChannelRack>, cx: &mut App) -> impl
     let filter_type_rack = rack.clone();
     let shape = section("Shape")
         .child(
+            // `flex_wrap` so a narrow panel stacks the two knob groups
+            // instead of clipping whichever one runs out of room — the
+            // border (not a separate divider child) travels with the amp
+            // group either way, rather than being left stranded alone on
+            // its own wrapped row.
             div()
                 .flex()
+                .flex_wrap()
                 .items_end()
                 .gap_5()
                 .child(
                     div()
                         .flex()
                         .gap_4()
+                        .pr_5()
+                        .border_r_1()
+                        .border_color(theme::BORDER)
                         .child(param_dial(channel_id, InstrumentParam::Attack, rack, &inst, DIAL_SIZE))
                         .child(param_dial(channel_id, InstrumentParam::Decay, rack, &inst, DIAL_SIZE))
                         .child(param_dial(channel_id, InstrumentParam::Sustain, rack, &inst, DIAL_SIZE))
                         .child(param_dial(channel_id, InstrumentParam::Release, rack, &inst, DIAL_SIZE)),
                 )
-                .child(div().w(px(1.0)).h(px(DIAL_SIZE + 24.0)).bg(theme::BORDER))
                 .child(
                     div()
                         .flex()
@@ -401,6 +458,26 @@ pub fn render(channel_id: u32, rack: &Entity<ChannelRack>, cx: &mut App) -> impl
         });
 
     let preset = if inst.preset_path.is_empty() { None } else { instrument::load_preset(&inst.preset_path) };
+
+    // The amp envelope's actual resolved shape (macro modulation
+    // included, same `instrument_shape` the audio engine itself calls),
+    // not just the raw knob values — so the curve moves when a macro
+    // that targets the envelope moves, not only when the ADSR dials do.
+    let voice_shape = instrument::instrument_shape(&inst, preset.as_deref());
+    let envelope_graph = section("Envelope").child(
+        div().h(px(80.0)).w_full().child(
+            LineChart::new(envelope_curve(voice_shape.attack, voice_shape.decay, voice_shape.sustain, voice_shape.release))
+                .id(("bloom-envelope", channel_id as usize))
+                .x(|p: &(String, f64)| p.0.clone())
+                .y(|p: &(String, f64)| p.1)
+                .stroke(IDENTITY_COLOR)
+                .x_axis(false)
+                .grid(false)
+                .interactive(false)
+                .appear(false),
+        ),
+    );
+
     let mut macros_grid = div().flex().flex_wrap().gap_4();
     for slot in 0..MACRO_COUNT {
         let label: &'static str = preset
@@ -542,6 +619,7 @@ pub fn render(channel_id: u32, rack: &Entity<ChannelRack>, cx: &mut App) -> impl
 
     let browser_bar = div()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap_3()
         .p_2()
@@ -549,12 +627,29 @@ pub fn render(channel_id: u32, rack: &Entity<ChannelRack>, cx: &mut App) -> impl
         .bg(theme::BG_PANEL)
         .border_1()
         .border_color(theme::BORDER)
-        .child(category_tabs)
+        // The category row can run wider than the panel once every
+        // category shows up (15+, now that the preset bundle is no
+        // longer just 5 hand-picked ones) — scrolls horizontally in its
+        // own lane instead of pushing the prev/next nav out of view or
+        // getting clipped outright.
+        .child(category_tabs.max_w(px(360.0)).overflow_x_scrollbar())
         .child(div().w(px(1.0)).h(px(28.0)).bg(theme::BORDER))
         .child(preset_nav);
+    let search_input = rack.update(cx, |r, cx| r.bloom_search_input(channel_id, window, cx));
+    let query = search_input.read(cx).value().trim().to_lowercase();
+    let filtered_presets: Vec<String> = if query.is_empty() {
+        preset_list.clone()
+    } else {
+        preset_list
+            .iter()
+            .filter(|p| instrument::preset_name_from_path(p).to_lowercase().contains(&query) || category_of(p).to_lowercase().contains(&query))
+            .cloned()
+            .collect()
+    };
+
     let mut preset_list_div = div().flex().flex_col().gap_1().max_h(px(480.0)).overflow_y_scrollbar();
     let mut last_category = String::new();
-    for (preset_idx, path) in preset_list.iter().enumerate() {
+    for (preset_idx, path) in filtered_presets.iter().enumerate() {
         let category = path.rsplit('/').nth(1).unwrap_or("").to_string();
         if category != last_category {
             preset_list_div = preset_list_div.child(
@@ -606,8 +701,11 @@ pub fn render(channel_id: u32, rack: &Entity<ChannelRack>, cx: &mut App) -> impl
                 .child(Icon::new(IconName::Sparkles).small().text_color(IDENTITY_COLOR))
                 .child(div().text_size(px(11.0)).font_weight(gpui::FontWeight::BOLD).text_color(theme::MAIN_TEXT).child("Presets")),
         )
+        .child(Input::new(&search_input).small())
         .child(if preset_list.is_empty() {
             div().text_size(px(10.0)).text_color(theme::BTN_TEXT.alpha(0.6)).child("No presets found in data/plugins/bloom/.").into_any_element()
+        } else if filtered_presets.is_empty() {
+            div().text_size(px(10.0)).text_color(theme::BTN_TEXT.alpha(0.6)).child("No presets match.").into_any_element()
         } else {
             preset_list_div.into_any_element()
         })
@@ -644,9 +742,10 @@ pub fn render(channel_id: u32, rack: &Entity<ChannelRack>, cx: &mut App) -> impl
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .gap_3()
                 .when(!browser_collapsed, |d| d.child(presets))
-                .child(div().flex().flex_col().gap_3().flex_1().child(shape).child(macros)),
+                .child(div().flex().flex_col().gap_3().flex_1().min_w(px(360.0)).child(shape).child(envelope_graph).child(macros)),
         )
         .into_any_element()
 }

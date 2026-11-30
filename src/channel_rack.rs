@@ -186,6 +186,11 @@ pub struct ChannelRack {
     /// browser tucked away behind the name/arrows nav most of the time;
     /// this mirrors that without forcing it closed for every session.
     bloom_browser_collapsed: HashSet<u32>,
+    /// One preset-search `InputState` per channel that has ever opened a
+    /// Bloom window — created lazily (`bloom_search_input`) since this
+    /// struct has no way to know ahead of time which channels will ever
+    /// open one, unlike `rename_input`'s single always-present slot.
+    bloom_search: std::collections::HashMap<u32, Entity<InputState>>,
 }
 
 impl ChannelRack {
@@ -271,6 +276,7 @@ impl ChannelRack {
             autosave: true,
             instrument_drag: None,
             bloom_browser_collapsed: HashSet::new(),
+            bloom_search: std::collections::HashMap::new(),
         };
         rack.push_snapshot();
         rack
@@ -700,6 +706,25 @@ impl ChannelRack {
             self.bloom_browser_collapsed.insert(channel_id);
         }
         cx.notify();
+    }
+
+    /// The preset-search box for one channel's Bloom window, created the
+    /// first time it's asked for. Subscribed to `InputEvent::Change` (not
+    /// just `PressEnter`/`Blur` like `rename_input`) since the preset list
+    /// needs to filter live as the user types, not just once they commit.
+    pub fn bloom_search_input(&mut self, channel_id: u32, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some(existing) = self.bloom_search.get(&channel_id) {
+            return existing.clone();
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search presets…"));
+        cx.subscribe(&input, |_this: &mut Self, _input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        self.bloom_search.insert(channel_id, input.clone());
+        input
     }
 
     pub fn toggle_play(&mut self, cx: &mut Context<Self>) {

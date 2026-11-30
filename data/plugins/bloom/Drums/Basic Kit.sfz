@@ -1,6 +1,7 @@
 // Basic Kit — Bloom starter preset: one drum per key from C5 (Allodium's
 // pitch 60, so plain step-sequencer hits play the kick). Closed hats
-// alternate between two samples (round robin).
+// alternate between two samples (round robin). Key 73 is a synthesized
+// cowbell (data/plugins/bloom/_samples/cowbell.wav), not LMMS content.
 // Samples: LMMS sample library (GPL-2.0+).
 <control>
 label_cc1=Tone
@@ -28,6 +29,7 @@ volume_oncc7=6
 <region> sample=../../../samples/Old Samples/drums/hihat_opened01.ogg key=70
 <region> sample=../../../samples/Old Samples/drums/crash01.ogg key=71
 <region> sample=../../../samples/Old Samples/drums/ride01.ogg key=72
+<region> sample=../_samples/cowbell.wav key=73 pitch_keytrack=0
 
 <group> seq_length=2
 <region> sample=../../../samples/Old Samples/drums/hihat_closed01.ogg key=66 seq_position=1

@@ -106,24 +106,31 @@ decides when a voice actually ends. Covered by `audio::voice_loop_tests`.
   `src-tauri/src/packs.rs`) — a whole separate subsystem (GitHub-hosted
   catalogs, resumable per-file downloads) out of scope for "add a plugin
   system."
-- **No macro-knob live-modulation readout, no `EnvelopeGraph` visualization,
-  no preset-browser search** in the Instrument window — see
-  `src/instrument_window.rs`'s own module doc.
+- **No macro-knob live-modulation readout** in the Instrument window — a
+  macro's knob shows its preset-provided label but not how far a held
+  modulation is currently pushing it. A preset-browser search box and a
+  small amp-envelope preview graph were added in a later pass (see
+  `src/instrument_window.rs`'s own module doc), so those are no longer
+  gaps.
 
 ## Bundled presets
 
-132 presets (`data/plugins/bloom/`) across 15 categories. Four are
-hand-written starter presets, one per category not otherwise covered by the
-generated set — Bass ("Acid Bass"), Synth Lead ("Saw Lead"), Drums ("Basic
-Kit"), Keys ("Soft Piano") — copied from `Allodium-tauri/data/instruments/`,
-with every `sample=` path adjusted from its own `../../samples/...` to this
-repo's `../../../samples/Old Samples/...` layout (this repo's preset root
-sits one folder deeper than the original's, and its bundled LMMS samples sit
-one folder deeper again). The other 128 come from `scripts/gen-bundled-
-presets.py`, a straight port of Allodium-tauri's own script of the same
-name (same generator tables) pointed at this repo's own preset root and
-sample layout — re-running it after editing the tables rewrites (and prunes)
-only the presets it generates; the four hand-written ones are untouched.
+133 presets (`data/plugins/bloom/`) across 15 categories. Five are
+hand-written starter presets — Bass ("Acid Bass"), Synth Lead ("Saw Lead"),
+Drums ("Basic Kit"), Keys ("Soft Piano") — one per category not otherwise
+covered by the generated set — copied from `Allodium-tauri/data/
+instruments/`, with every `sample=` path adjusted from its own `../../
+samples/...` to this repo's `../../../samples/Old Samples/...` layout (this
+repo's preset root sits one folder deeper than the original's, and its
+bundled LMMS samples sit one folder deeper again); plus a standalone
+"Cowbell" (Drums), built from scratch around a synthesized sample
+(`data/plugins/bloom/_samples/cowbell.wav`, `scripts/gen-cowbell.py`) rather
+than ported from Allodium-tauri at all. The other 128 come from
+`scripts/gen-bundled-presets.py`, a straight port of Allodium-tauri's own
+script of the same name (same generator tables) pointed at this repo's own
+preset root and sample layout — re-running it after editing the tables
+rewrites (and prunes) only the presets it generates; the five hand-written
+ones are untouched.
 Pinned by a test (`instrument::preset_loader`'s own module tests) that
 every bundled preset actually parses and every region's sample resolves to
 a real file on disk — not just eyeballed.
@@ -137,6 +144,26 @@ gap, not introduced by this stage: `data/samples/` (`CREDITS.md`/`LICENSE`
 included) is `.gitignore`d wholesale, so that attribution currently only
 exists on disk, not in git history — worth fixing separately if the sample
 library itself is ever meant to ship with a fresh clone.
+
+## Follow-up: a real "replays its own attack transient" bug in struck/plucked presets
+
+Found once the preset count grew past the original 5: several presets built
+on the `sampled_decay` archetype (plucked/struck instruments — guitar,
+piano, bass, bells) set no SFZ `loop_mode` at all, and some of their own
+`ampeg_decay`+`ampeg_release` tails genuinely outlast the raw recording
+(`piano01.ogg` is ~0.9s against "Bright Piano"'s ~4.3s envelope). This
+engine's own loop-range fallback (`audio::mod`'s `region_loop_range` —
+anything *not* explicitly one-shot loops the whole sample, there specifically
+so a long piano-roll/held note doesn't go silent early once a short drum
+sample runs out) then wrapped these back to frame 0 and replayed the
+strike's attack transient while the note was still ringing out — audible as
+a repeating echo, not a single natural decay. Fixed by adding
+`loop_mode=one_shot` to the `sampled_decay` archetype in
+`scripts/gen-bundled-presets.py` and to the hand-written "Soft Piano" (same
+shape, written before the archetype existed). Genuinely-sustained archetypes
+(`sampled`, for organ/strings/pads/brass, which *do* need to loop to hold
+past their own recorded length) are unaffected — only the decaying,
+never-meant-to-loop ones were.
 
 ## Follow-up pass: presets' home, a real channel-rack bug, and the window's own feel
 

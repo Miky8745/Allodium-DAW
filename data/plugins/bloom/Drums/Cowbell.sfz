@@ -1,0 +1,16 @@
+// Cowbell — Bloom starter preset: a synthesized 808/909-style cowbell hit
+// (data/plugins/bloom/_samples/cowbell.wav, scripts/gen-cowbell.py —
+// original synthesis, not LMMS content), on every key so it plays the
+// same hit regardless of pitch, same as a real drum machine's cowbell.
+<control>
+label_cc1=Tone
+set_cc1=100
+
+<global>
+loop_mode=one_shot
+pitch_keytrack=0
+ampeg_attack=0.001 ampeg_sustain=100 ampeg_release=0.05
+fil_type=lpf_2p cutoff=8000
+cutoff_oncc1=10000
+
+<region> sample=../_samples/cowbell.wav lokey=0 hikey=127
