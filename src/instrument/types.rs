@@ -63,6 +63,129 @@ pub struct InstrumentSettings {
     /// `MACRO_COUNT` values, `0..1` — mapped by the preset's
     /// `label_cc`/`…_oncc` opcodes (`voice_shape::macro_mods`).
     pub macros: MacrosXml,
+    /// Insert effects chain (pitch shift, delay, reverb, limiter) — see
+    /// `EffectsSettings`'s own doc comment.
+    #[serde(default)]
+    pub effects: EffectsSettings,
+}
+
+fn default_pitch_shift_mix() -> f64 {
+    1.0
+}
+fn default_delay_time_ms() -> f64 {
+    250.0
+}
+fn default_delay_feedback() -> f64 {
+    0.35
+}
+fn default_delay_mix() -> f64 {
+    0.3
+}
+fn default_reverb_size() -> f64 {
+    0.5
+}
+fn default_reverb_damping() -> f64 {
+    0.5
+}
+fn default_reverb_mix() -> f64 {
+    0.3
+}
+fn default_limiter_threshold_db() -> f64 {
+    -1.0
+}
+fn default_limiter_release_ms() -> f64 {
+    80.0
+}
+
+/// Bloom's own per-channel insert effects chain, applied (in this fixed
+/// order: pitch shift → delay → reverb → limiter) to the sum of that
+/// channel's own voices before it joins the mixer bus — `audio::mod`'s
+/// `ChannelFx`. Each effect is independently on/off (`*_enabled`); when
+/// off it costs nothing beyond the bypass check, same "no-op is free"
+/// convention `BiquadLowpass::bypass` already uses. Every numeric field
+/// still deserializes to a sensible non-zero value for a project saved
+/// before this struct existed (`#[serde(default = "...")]` per field,
+/// since `enabled: false` alone isn't enough — the moment a user flips a
+/// never-before-touched effect on, it should land on a musically useful
+/// starting point, not `0.0`).
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct EffectsSettings {
+    #[serde(default)]
+    pub pitch_shift_enabled: bool,
+    /// Semitones, `-24..24` — independent of `InstrumentSettings::tune`:
+    /// this is a time-domain pitch shifter (dual overlapping grains) run
+    /// as a post-voice effect, so it never changes the voice's own
+    /// playback speed/duration the way `tune` does.
+    #[serde(default)]
+    pub pitch_shift_semitones: f64,
+    /// Dry/wet, `0..1`.
+    #[serde(default = "default_pitch_shift_mix")]
+    pub pitch_shift_mix: f64,
+
+    #[serde(default)]
+    pub delay_enabled: bool,
+    /// Milliseconds, `1..2000`.
+    #[serde(default = "default_delay_time_ms")]
+    pub delay_time_ms: f64,
+    /// `0..0.95`.
+    #[serde(default = "default_delay_feedback")]
+    pub delay_feedback: f64,
+    /// Dry/wet, `0..1`.
+    #[serde(default = "default_delay_mix")]
+    pub delay_mix: f64,
+
+    #[serde(default)]
+    pub reverb_enabled: bool,
+    /// Room size, `0..1`.
+    #[serde(default = "default_reverb_size")]
+    pub reverb_size: f64,
+    /// `0..1`.
+    #[serde(default = "default_reverb_damping")]
+    pub reverb_damping: f64,
+    /// Dry/wet, `0..1`.
+    #[serde(default = "default_reverb_mix")]
+    pub reverb_mix: f64,
+
+    #[serde(default)]
+    pub limiter_enabled: bool,
+    /// dB, `-24..0`.
+    #[serde(default = "default_limiter_threshold_db")]
+    pub limiter_threshold_db: f64,
+    /// Milliseconds, `10..500`.
+    #[serde(default = "default_limiter_release_ms")]
+    pub limiter_release_ms: f64,
+}
+
+impl Default for EffectsSettings {
+    fn default() -> Self {
+        EffectsSettings {
+            pitch_shift_enabled: false,
+            pitch_shift_semitones: 0.0,
+            pitch_shift_mix: default_pitch_shift_mix(),
+            delay_enabled: false,
+            delay_time_ms: default_delay_time_ms(),
+            delay_feedback: default_delay_feedback(),
+            delay_mix: default_delay_mix(),
+            reverb_enabled: false,
+            reverb_size: default_reverb_size(),
+            reverb_damping: default_reverb_damping(),
+            reverb_mix: default_reverb_mix(),
+            limiter_enabled: false,
+            limiter_threshold_db: default_limiter_threshold_db(),
+            limiter_release_ms: default_limiter_release_ms(),
+        }
+    }
+}
+
+impl EffectsSettings {
+    /// Whether this chain does anything at all — the gate `audio::mod`
+    /// uses to decide whether a channel needs the (slightly more
+    /// expensive) per-channel accumulation path at all, versus every
+    /// other voice's direct-to-bus fast path.
+    pub fn any_enabled(&self) -> bool {
+        self.pitch_shift_enabled || self.delay_enabled || self.reverb_enabled || self.limiter_enabled
+    }
 }
 
 impl Default for InstrumentSettings {
@@ -86,6 +209,7 @@ impl Default for InstrumentSettings {
             filter_env_decay: 0.3,
             tune: 0.0,
             macros: MacrosXml { value: vec![0.5; MACRO_COUNT] },
+            effects: EffectsSettings::default(),
         }
     }
 }

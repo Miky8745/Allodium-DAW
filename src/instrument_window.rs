@@ -55,8 +55,8 @@ use gpui::component::input::{Input, InputState};
 use gpui::component::scroll::ScrollableElement;
 use gpui::component::{Icon, Sizable};
 use gpui::{
-    App, ClickEvent, Div, Entity, Hsla, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Styled, Window, div,
-    prelude::*, px,
+    AnyElement, App, ClickEvent, Div, Entity, Hsla, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Styled,
+    Window, div, prelude::*, px,
 };
 
 use crate::channel_rack::ChannelRack;
@@ -147,6 +147,21 @@ pub enum InstrumentParam {
     Resonance,
     Tune,
     Macro(usize),
+    /// Cents, `-9600..9600` — how far (and which direction) the filter
+    /// envelope pushes cutoff away from its static `Cutoff` value.
+    FilterEnvDepth,
+    FilterEnvAttack,
+    FilterEnvDecay,
+    PitchShiftSemitones,
+    PitchShiftMix,
+    DelayTime,
+    DelayFeedback,
+    DelayMix,
+    ReverbSize,
+    ReverbDamping,
+    ReverbMix,
+    LimiterThreshold,
+    LimiterRelease,
 }
 
 impl InstrumentParam {
@@ -158,6 +173,13 @@ impl InstrumentParam {
             Self::Cutoff => CUTOFF_MIN,
             Self::Resonance => 0.0,
             Self::Tune => -24.0,
+            Self::FilterEnvDepth => -9600.0,
+            Self::FilterEnvAttack | Self::FilterEnvDecay => 0.001,
+            Self::PitchShiftSemitones => -24.0,
+            Self::PitchShiftMix | Self::DelayFeedback | Self::DelayMix | Self::ReverbSize | Self::ReverbDamping | Self::ReverbMix => 0.0,
+            Self::DelayTime => 1.0,
+            Self::LimiterThreshold => -24.0,
+            Self::LimiterRelease => 10.0,
         }
     }
 
@@ -168,6 +190,13 @@ impl InstrumentParam {
             Self::Cutoff => CUTOFF_MAX,
             Self::Resonance => 24.0,
             Self::Tune => 24.0,
+            Self::FilterEnvDepth => 9600.0,
+            Self::FilterEnvAttack | Self::FilterEnvDecay => 4.0,
+            Self::PitchShiftSemitones => 24.0,
+            Self::PitchShiftMix | Self::DelayFeedback | Self::DelayMix | Self::ReverbSize | Self::ReverbDamping | Self::ReverbMix => 1.0,
+            Self::DelayTime => 2000.0,
+            Self::LimiterThreshold => 0.0,
+            Self::LimiterRelease => 500.0,
         }
     }
 
@@ -185,6 +214,19 @@ impl InstrumentParam {
             Self::Resonance => inst.resonance,
             Self::Tune => inst.tune,
             Self::Macro(slot) => inst.macro_value(slot),
+            Self::FilterEnvDepth => inst.filter_env_depth,
+            Self::FilterEnvAttack => inst.filter_env_attack,
+            Self::FilterEnvDecay => inst.filter_env_decay,
+            Self::PitchShiftSemitones => inst.effects.pitch_shift_semitones,
+            Self::PitchShiftMix => inst.effects.pitch_shift_mix,
+            Self::DelayTime => inst.effects.delay_time_ms,
+            Self::DelayFeedback => inst.effects.delay_feedback,
+            Self::DelayMix => inst.effects.delay_mix,
+            Self::ReverbSize => inst.effects.reverb_size,
+            Self::ReverbDamping => inst.effects.reverb_damping,
+            Self::ReverbMix => inst.effects.reverb_mix,
+            Self::LimiterThreshold => inst.effects.limiter_threshold_db,
+            Self::LimiterRelease => inst.effects.limiter_release_ms,
         }
     }
 
@@ -203,6 +245,19 @@ impl InstrumentParam {
                 }
                 inst.macros.value[slot] = v;
             }
+            Self::FilterEnvDepth => inst.filter_env_depth = v,
+            Self::FilterEnvAttack => inst.filter_env_attack = v,
+            Self::FilterEnvDecay => inst.filter_env_decay = v,
+            Self::PitchShiftSemitones => inst.effects.pitch_shift_semitones = v,
+            Self::PitchShiftMix => inst.effects.pitch_shift_mix = v,
+            Self::DelayTime => inst.effects.delay_time_ms = v,
+            Self::DelayFeedback => inst.effects.delay_feedback = v,
+            Self::DelayMix => inst.effects.delay_mix = v,
+            Self::ReverbSize => inst.effects.reverb_size = v,
+            Self::ReverbDamping => inst.effects.reverb_damping = v,
+            Self::ReverbMix => inst.effects.reverb_mix = v,
+            Self::LimiterThreshold => inst.effects.limiter_threshold_db = v,
+            Self::LimiterRelease => inst.effects.limiter_release_ms = v,
         }
     }
 
@@ -216,16 +271,35 @@ impl InstrumentParam {
             Self::Resonance => "Resonance",
             Self::Tune => "Tune",
             Self::Macro(_) => "Macro",
+            Self::FilterEnvDepth => "Env Depth",
+            Self::FilterEnvAttack => "Env Attack",
+            Self::FilterEnvDecay => "Env Decay",
+            Self::PitchShiftSemitones => "Pitch",
+            Self::PitchShiftMix => "Mix",
+            Self::DelayTime => "Time",
+            Self::DelayFeedback => "Feedback",
+            Self::DelayMix => "Mix",
+            Self::ReverbSize => "Size",
+            Self::ReverbDamping => "Damping",
+            Self::ReverbMix => "Mix",
+            Self::LimiterThreshold => "Threshold",
+            Self::LimiterRelease => "Release",
         }
     }
 
     pub fn value_text(self, v: f64) -> String {
         match self {
-            Self::Attack | Self::Decay | Self::Release => format!("{:.0}ms", v * 1000.0),
-            Self::Sustain | Self::Macro(_) => format!("{:.0}%", v * 100.0),
+            Self::Attack | Self::Decay | Self::Release | Self::FilterEnvAttack | Self::FilterEnvDecay => format!("{:.0}ms", v * 1000.0),
+            Self::Sustain | Self::Macro(_) | Self::PitchShiftMix | Self::DelayFeedback | Self::DelayMix | Self::ReverbSize | Self::ReverbDamping | Self::ReverbMix => {
+                format!("{:.0}%", v * 100.0)
+            }
             Self::Cutoff => format!("{:.0}Hz", v),
             Self::Resonance => format!("{v:.1}dB"),
-            Self::Tune => format!("{v:+.0}st"),
+            Self::Tune | Self::PitchShiftSemitones => format!("{v:+.0}st"),
+            Self::FilterEnvDepth => format!("{v:+.0}¢"),
+            Self::DelayTime => format!("{:.0}ms", v),
+            Self::LimiterThreshold => format!("{v:.1}dB"),
+            Self::LimiterRelease => format!("{:.0}ms", v),
         }
     }
 }
@@ -290,8 +364,76 @@ fn param_id(param: InstrumentParam) -> usize {
         InstrumentParam::Cutoff => 4,
         InstrumentParam::Resonance => 5,
         InstrumentParam::Tune => 6,
+        InstrumentParam::FilterEnvDepth => 7,
+        InstrumentParam::FilterEnvAttack => 8,
+        InstrumentParam::FilterEnvDecay => 9,
+        InstrumentParam::PitchShiftSemitones => 10,
+        InstrumentParam::PitchShiftMix => 11,
+        InstrumentParam::DelayTime => 12,
+        InstrumentParam::DelayFeedback => 13,
+        InstrumentParam::DelayMix => 14,
+        InstrumentParam::ReverbSize => 15,
+        InstrumentParam::ReverbDamping => 16,
+        InstrumentParam::ReverbMix => 17,
+        InstrumentParam::LimiterThreshold => 18,
+        InstrumentParam::LimiterRelease => 19,
         InstrumentParam::Macro(slot) => 100 + slot,
     }
+}
+
+/// One row of `Effects`: a small sliding-pill on/off switch (same shape
+/// as the header's own power switch, just smaller — a peer control, not
+/// the dialog's single most important one) plus a title, then that
+/// effect's own dials — dimmed (not hidden) while off, so a muscle-memory
+/// drag still works to set an effect up before switching it on.
+fn fx_row(
+    channel_id: u32,
+    rack: &Entity<ChannelRack>,
+    title: &'static str,
+    toggle_id: &'static str,
+    enabled: bool,
+    on_toggle: impl Fn(&mut InstrumentSettings) + 'static,
+    dials: Vec<AnyElement>,
+) -> impl IntoElement {
+    let toggle_rack = rack.clone();
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_2()
+        .rounded(theme::RADIUS_SM)
+        .when(enabled, |d| d.bg(IDENTITY_COLOR.alpha(0.06)))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .id(toggle_id)
+                        .w(px(32.0))
+                        .h(px(18.0))
+                        .rounded(theme::RADIUS_LG)
+                        .cursor_pointer()
+                        .relative()
+                        .bg(if enabled { IDENTITY_COLOR.alpha(0.9) } else { theme::BTN_BORDER })
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(2.0))
+                                .left(if enabled { px(16.0) } else { px(2.0) })
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .rounded_full()
+                                .bg(theme::MAIN_TEXT),
+                        )
+                        .on_click(move |_: &ClickEvent, _, cx| {
+                            toggle_rack.update(cx, |r, cx| r.update_instrument(channel_id, cx, |i| on_toggle(i)));
+                        }),
+                )
+                .child(div().text_size(px(10.5)).font_weight(gpui::FontWeight::BOLD).text_color(theme::MAIN_TEXT).child(title)),
+        )
+        .child(div().flex().flex_wrap().gap_3().when(!enabled, |d| d.opacity(0.4)).children(dials))
 }
 
 fn section(title: &'static str) -> Div {
@@ -423,9 +565,25 @@ pub fn render(channel_id: u32, rack: &Entity<ChannelRack>, window: &mut Window, 
                     div()
                         .flex()
                         .gap_4()
+                        .pr_5()
+                        .border_r_1()
+                        .border_color(theme::BORDER)
                         .child(param_dial(channel_id, InstrumentParam::Cutoff, rack, &inst, DIAL_SIZE))
                         .child(param_dial(channel_id, InstrumentParam::Resonance, rack, &inst, DIAL_SIZE))
                         .child(param_dial(channel_id, InstrumentParam::Tune, rack, &inst, DIAL_SIZE)),
+                )
+                .child(
+                    // The filter envelope's own attack/decay/depth — a
+                    // standard VCF's other half, not a separate section:
+                    // it only ever matters alongside the Cutoff/Resonance
+                    // dials it sweeps, so it reads as one filter unit with
+                    // them rather than its own disconnected box.
+                    div()
+                        .flex()
+                        .gap_4()
+                        .child(param_dial(channel_id, InstrumentParam::FilterEnvDepth, rack, &inst, DIAL_SIZE))
+                        .child(param_dial(channel_id, InstrumentParam::FilterEnvAttack, rack, &inst, DIAL_SIZE))
+                        .child(param_dial(channel_id, InstrumentParam::FilterEnvDecay, rack, &inst, DIAL_SIZE)),
                 ),
         )
         .child(
@@ -447,15 +605,7 @@ pub fn render(channel_id: u32, rack: &Entity<ChannelRack>, window: &mut Window, 
                     };
                     filter_type_rack.update(cx, |r, cx| r.update_instrument(channel_id, cx, |i| i.filter_type = next));
                 }),
-        )
-        .when(inst.filter_type != FilterType::Lowpass, |d| {
-            d.child(
-                div()
-                    .text_size(px(8.5))
-                    .text_color(theme::BTN_TEXT.alpha(0.6))
-                    .child("Highpass/Bandpass are stored but play unfiltered in this build."),
-            )
-        });
+        );
 
     let preset = if inst.preset_path.is_empty() { None } else { instrument::load_preset(&inst.preset_path) };
 
@@ -496,6 +646,67 @@ pub fn render(channel_id: u32, rack: &Entity<ChannelRack>, window: &mut Window, 
         );
     }
     let macros = section("Mods").child(macros_grid);
+
+    // Bloom's own insert-effects chain (`instrument::EffectsSettings`,
+    // `audio::effects::ChannelFx`) — pitch shift, delay, reverb, limiter,
+    // in that fixed processing order, each its own on/off row rather than
+    // nested sub-sections, since there are only 2-3 dials per effect.
+    let effects = section("Effects").child(
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_4()
+            .child(fx_row(
+                channel_id,
+                rack,
+                "Pitch Shift",
+                "bloom-fx-pitch",
+                inst.effects.pitch_shift_enabled,
+                |i| i.effects.pitch_shift_enabled = !i.effects.pitch_shift_enabled,
+                vec![
+                    param_dial(channel_id, InstrumentParam::PitchShiftSemitones, rack, &inst, DIAL_SIZE).into_any_element(),
+                    param_dial(channel_id, InstrumentParam::PitchShiftMix, rack, &inst, DIAL_SIZE).into_any_element(),
+                ],
+            ))
+            .child(fx_row(
+                channel_id,
+                rack,
+                "Delay",
+                "bloom-fx-delay",
+                inst.effects.delay_enabled,
+                |i| i.effects.delay_enabled = !i.effects.delay_enabled,
+                vec![
+                    param_dial(channel_id, InstrumentParam::DelayTime, rack, &inst, DIAL_SIZE).into_any_element(),
+                    param_dial(channel_id, InstrumentParam::DelayFeedback, rack, &inst, DIAL_SIZE).into_any_element(),
+                    param_dial(channel_id, InstrumentParam::DelayMix, rack, &inst, DIAL_SIZE).into_any_element(),
+                ],
+            ))
+            .child(fx_row(
+                channel_id,
+                rack,
+                "Reverb",
+                "bloom-fx-reverb",
+                inst.effects.reverb_enabled,
+                |i| i.effects.reverb_enabled = !i.effects.reverb_enabled,
+                vec![
+                    param_dial(channel_id, InstrumentParam::ReverbSize, rack, &inst, DIAL_SIZE).into_any_element(),
+                    param_dial(channel_id, InstrumentParam::ReverbDamping, rack, &inst, DIAL_SIZE).into_any_element(),
+                    param_dial(channel_id, InstrumentParam::ReverbMix, rack, &inst, DIAL_SIZE).into_any_element(),
+                ],
+            ))
+            .child(fx_row(
+                channel_id,
+                rack,
+                "Limiter",
+                "bloom-fx-limiter",
+                inst.effects.limiter_enabled,
+                |i| i.effects.limiter_enabled = !i.effects.limiter_enabled,
+                vec![
+                    param_dial(channel_id, InstrumentParam::LimiterThreshold, rack, &inst, DIAL_SIZE).into_any_element(),
+                    param_dial(channel_id, InstrumentParam::LimiterRelease, rack, &inst, DIAL_SIZE).into_any_element(),
+                ],
+            )),
+    );
 
     let presets_rack = rack.clone();
     let preset_list = instrument::list_presets();
@@ -745,7 +956,7 @@ pub fn render(channel_id: u32, rack: &Entity<ChannelRack>, window: &mut Window, 
                 .flex_wrap()
                 .gap_3()
                 .when(!browser_collapsed, |d| d.child(presets))
-                .child(div().flex().flex_col().gap_3().flex_1().min_w(px(360.0)).child(shape).child(envelope_graph).child(macros)),
+                .child(div().flex().flex_col().gap_3().flex_1().min_w(px(360.0)).child(shape).child(envelope_graph).child(macros).child(effects)),
         )
         .into_any_element()
 }

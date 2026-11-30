@@ -93,15 +93,6 @@ decides when a voice actually ends. Covered by `audio::voice_loop_tests`.
   uses the preset's static `sw_default` rather than whichever switch key was
   pressed most recently. `Basic Kit.sfz`'s closed-hat round robin (below)
   only ever plays `hihat_closed01.ogg` as a result — audible, not a crash.
-- **The filter envelope's own attack/decay/depth are parsed and stored but
-  not applied** — only the static base cutoff/resonance plays, same
-  limitation this engine's pre-existing per-note mod X/Y filter already has
-  (no time-varying biquad-coefficient path at all). A full per-frame
-  filter-envelope sweep is real future work, not done here.
-- **Highpass/bandpass filter types fall back to unfiltered.**
-  `BiquadLowpass` (the engine's one filter implementation) is a lowpass-only
-  topology; `InstrumentSettings::filter_type` is still saved and shown in the
-  Instrument window, it just doesn't do anything for the other two yet.
 - **No packs/downloadable instruments** (Allodium-tauri's `PackBrowser.svelte`,
   `src-tauri/src/packs.rs`) — a whole separate subsystem (GitHub-hosted
   catalogs, resumable per-file downloads) out of scope for "add a plugin
@@ -271,14 +262,93 @@ currently looking at" needed a real answer for QWERTY-typing routing
   Rack behind it. Falls back to the old selected-channel behavior
   whenever no Bloom window is frontmost, unchanged.
 
+## Follow-up: standard VCF + filter envelope closed, plus a new insert-effects chain
+
+Closed the two filter-related scope cuts above, and added four new
+insert effects (pitch shift, delay, reverb, limiter) the engine never had
+at all before — user request: "pitch shifting, a standard VCF, a filter
+envelope, delay, reverb and limiter."
+
+- `audio::mod`'s filter (renamed `BiquadLowpass` → `Biquad`) is now a
+  real 3-mode RBJ topology (`BiquadKind::{Lowpass,Highpass,Bandpass}`,
+  mapped straight from `instrument::FilterType`) instead of lowpass-only
+  — `trigger_instrument_note`/`trigger_live_note` build whichever kind
+  the preset/channel actually asked for, closing "Highpass/bandpass
+  filter types fall back to unfiltered."
+- The filter envelope (`instrument::FilterShape`'s already-existing
+  `env_depth`/`env_attack`/`env_decay`) now actually sweeps cutoff —
+  `Voice::filter_env` (a new `FilterEnv`, an attack→decay-to-zero shape
+  with no sustain stage, same as SFZ's own `fileg` opcodes) recomputes
+  `Biquad::set_cutoff` every 32 frames (a block update, the standard way
+  to amortize a sweeping filter's trig cost — not every sample).
+  `Biquad::set_cutoff` recomputes coefficients in place, leaving the
+  running `x1/x2/y1/y2` state untouched, so the sweep doesn't click at
+  every recompute.
+- New `instrument::EffectsSettings` (nested on `InstrumentSettings`):
+  pitch shift (semitones + mix), delay (time/feedback/mix), reverb
+  (size/damping/mix), limiter (threshold/release) — each independently
+  on/off, run in that fixed order. Every numeric field has its own
+  `#[serde(default = "...")]` (not just `bool::default()` for `enabled`),
+  so a project saved before this struct existed still lands on a
+  musically sensible knob position the first time a user switches a
+  never-touched effect on, rather than `0.0`.
+- New `src/audio/effects.rs` — none of these are ports (neither this
+  engine nor Allodium-tauri ever had any of them; Allodium-tauri's own
+  `docs/instrument.md` lists "effects (reverb/delay/chorus...)" as a
+  stretch-scope item it never built either), just standard, well-known
+  DSP shapes sized to be cheap enough per-channel on the real-time
+  thread:
+  - **Pitch shift**: a dual-tap granular shifter — two overlapping
+    windowed reads of a short ring buffer, antiphase-offset so one tap
+    is always near its window's peak while the other resets, no FFT.
+  - **Delay**: a plain stereo feedback delay, each channel's own ring
+    buffer feeding back into itself (no ping-pong).
+  - **Reverb**: Freeverb's own topology (Jezar at Dreampoint's
+    public-domain design: parallel combs with a damped feedback lowpass,
+    into series allpasses, stereo via a small comb-length offset between
+    ears) scaled down to 4 combs + 2 allpasses per ear instead of the
+    original's 8+4, to keep the module small.
+  - **Limiter**: feed-forward, no lookahead, instant attack + exponential
+    release — the standard "simple limiter" shape, same simplification
+    this engine's existing master-bus `tanh` soft-clip already leans on
+    elsewhere.
+- Wiring (`audio::mod`): a voice tags itself with `effects: Option<Arc
+  <EffectsSettings>>` at trigger time whenever its channel's
+  `EffectsSettings::any_enabled()`. Per output frame, such voices
+  accumulate into a small scratch `Vec` (`fx_accum` — not a `HashMap`,
+  since at most a handful of channels have effects active in any one
+  frame) keyed by channel id instead of going straight to their bus; once
+  every voice has rendered, each entry runs through that channel's own
+  persistent `ChannelFx` (`channel_fx: HashMap<channel_id, ChannelFx>`,
+  inserted lazily and never evicted, so a delay/reverb tail already
+  ringing survives an unrelated settings edit) before joining its bus.
+  Every other voice (no Bloom, or Bloom with every effect off) takes the
+  pre-existing direct-to-bus path, completely unchanged — this only costs
+  anything on a channel that actually turned an effect on.
+- Instrument window: the filter envelope's three dials joined the
+  existing Cutoff/Resonance/Tune knob group (one filter unit, not a
+  separate section) instead of getting their own box; a new "Effects"
+  section holds the four new effects, each its own small on/off pill
+  (same sliding-dot shape as the header's power switch, just smaller)
+  plus dials — dimmed, not hidden, while off, so a muscle-memory drag
+  still sets an effect up before switching it on. Removed the
+  now-closed "Highpass/Bandpass are stored but play unfiltered in this
+  build" caveat text.
+
 ## Confirmed
 
-`nix-shell --run "cargo build"`/`cargo test` clean — 46 tests (up from 24
-before this stage), including the new envelope-loop tests, the
+`nix-shell --run "cargo build"`/`cargo test` clean — 56 tests (up from 24
+before this stage, 46 before the VCF/filter-envelope/effects-chain
+follow-up above), including the new envelope-loop tests, the
 `AdsrSustained` live-note envelope tests, the SFZ parser/region-select/
-voice-shape unit tests, the plugin-registry tests, and the bundled-preset
-parse-and-resolve test. Not yet confirmed by ear (this
+voice-shape unit tests, the plugin-registry tests, the bundled-preset
+parse-and-resolve test, a highpass/lowpass frequency-response test, a
+`Biquad::set_cutoff`-preserves-running-state test, a filter-envelope
+sweep test, and per-effect DSP tests (pitch shifter, delay echo timing,
+limiter threshold, reverb tail). Not yet confirmed by ear (this
 environment can't listen, per Stage 3's own note on that same limitation) —
 worth a real listening pass once the app is open: assign Bloom to a channel,
 load "Saw Lead" or "Analog Pad," and hold a long Piano-Roll note across the
-sample's own loop point to hear the envelope-duration fix actually matter.
+sample's own loop point to hear the envelope-duration fix actually matter,
+plus a pass over the new Effects section (pitch shift/delay/reverb/limiter)
+and the filter envelope sweep on a bright preset like "Angry Saw Lead."

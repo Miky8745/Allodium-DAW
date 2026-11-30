@@ -5,6 +5,7 @@
 //! replaced Stage 3's immutable-snapshot simplification once Channel Rack
 //! actually needed live edits mid-playback).
 
+mod effects;
 mod envelope;
 mod pitch;
 mod sample;
@@ -23,11 +24,12 @@ use std::time::Duration;
 
 use rustfft::num_complex::Complex32;
 
+use effects::ChannelFx;
 use system_capture::SystemCapture;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
-use crate::instrument::{self, InstrumentSettings, SfzInstrument, SfzLoop};
+use crate::instrument::{self, EffectsSettings, InstrumentSettings, SfzInstrument, SfzLoop};
 use crate::project::{Channel, Note, ProjectFile};
 
 /// An instrument-enabled (`crate::plugin::BLOOM_ID`-assigned) channel's
@@ -314,54 +316,95 @@ pub fn build_snapshot(
     Ok(PlaybackSnapshot { channels, pattern_length_steps, steps_per_bar: project.beats_per_bar.max(1) * 4 })
 }
 
-/// A one-pole-per-stage RBJ lowpass biquad, applied to a voice's mono
-/// sample before its pan split — Allodium-tauri's own per-note `modX`
-/// (cutoff)/`modY` (resonance/Q) filter. `bypass()` (the no-filter case —
-/// every voice that isn't a Piano-Roll/step note, and a note at its
-/// default `mod_x: 1.0` which maps to a cutoff at/above Nyquist) skips the
-/// coefficient math entirely rather than running an identity filter, so
-/// the common "no filtering" case costs nothing extra per sample.
-#[derive(Clone, Copy)]
-enum BiquadLowpass {
-    Bypass,
-    Active { b0: f32, b1: f32, b2: f32, a1: f32, a2: f32, x1: f32, x2: f32, y1: f32, y2: f32 },
+/// Which RBJ biquad topology `Biquad` computes coefficients for — this
+/// engine's "standard VCF": one 2-pole filter node that can be any of the
+/// three types a synth voice typically wants, rather than the lowpass-only
+/// topology this engine shipped with before (see `docs/stage-11-plugin-
+/// system.md`'s "Highpass/bandpass filter types fall back to unfiltered"
+/// scope cut, now closed).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BiquadKind {
+    Lowpass,
+    Highpass,
+    /// Constant 0dB peak gain — RBJ's "BPF (constant 0 dB peak gain)"
+    /// variant, so sweeping cutoff doesn't also sweep perceived loudness.
+    Bandpass,
 }
 
-impl BiquadLowpass {
+impl From<instrument::FilterType> for BiquadKind {
+    fn from(t: instrument::FilterType) -> Self {
+        match t {
+            instrument::FilterType::Lowpass => BiquadKind::Lowpass,
+            instrument::FilterType::Highpass => BiquadKind::Highpass,
+            instrument::FilterType::Bandpass => BiquadKind::Bandpass,
+        }
+    }
+}
+
+/// A one-pole-per-stage RBJ biquad (lowpass/highpass/bandpass), applied to
+/// a voice's mono sample before its pan split — Allodium-tauri's own
+/// per-note `modX` (cutoff)/`modY` (resonance/Q) filter uses this as a
+/// fixed lowpass; Bloom's instrument filter (`trigger_instrument_note`/
+/// `trigger_live_note`) picks whichever `BiquadKind` the preset/channel
+/// asks for. `bypass()` (the no-filter case) skips the coefficient math
+/// entirely rather than running an identity filter, so the common "no
+/// filtering" case costs nothing extra per sample. `set_cutoff` recomputes
+/// coefficients in place, preserving the running `x1/x2/y1/y2` state, so a
+/// filter envelope (`Voice::filter_env`) can sweep cutoff over time
+/// without a click at every recompute.
+#[derive(Clone, Copy)]
+enum Biquad {
+    Bypass,
+    Active { kind: BiquadKind, b0: f32, b1: f32, b2: f32, a1: f32, a2: f32, x1: f32, x2: f32, y1: f32, y2: f32 },
+}
+
+impl Biquad {
     fn bypass() -> Self {
-        BiquadLowpass::Bypass
+        Biquad::Bypass
     }
 
     /// `cutoff_hz` at/above ~49% of `sample_rate` (Nyquist) is treated as
-    /// "fully open" — the RBJ formula's `sin`/`cos` terms become
-    /// numerically unstable right at Nyquist, and a note's default
-    /// `mod_x: 1.0` maps to 20kHz, which is above Nyquist at common
-    /// sample rates anyway (so this is also just the common case, not an
-    /// edge case).
-    fn new(cutoff_hz: f32, q: f32, sample_rate: u32) -> Self {
-        let nyquist = sample_rate as f32 * 0.5;
-        if cutoff_hz >= nyquist * 0.98 {
-            return BiquadLowpass::Bypass;
+    /// "fully open" for a lowpass — the RBJ formula's `sin`/`cos` terms
+    /// become numerically unstable right at Nyquist, and a note's default
+    /// `mod_x: 1.0` maps to 20kHz, which is above Nyquist at common sample
+    /// rates anyway. A highpass has no such bypass range (its "fully open"
+    /// end is a near-zero cutoff, which the RBJ formula handles fine); a
+    /// bandpass is never bypassed — it always filters by definition.
+    fn new(kind: BiquadKind, cutoff_hz: f32, q: f32, sample_rate: u32) -> Self {
+        if kind == BiquadKind::Lowpass {
+            let nyquist = sample_rate as f32 * 0.5;
+            if cutoff_hz >= nyquist * 0.98 {
+                return Biquad::Bypass;
+            }
         }
+        let mut f = Biquad::Active { kind, b0: 0.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0 };
+        f.set_cutoff(cutoff_hz, q, sample_rate);
+        f
+    }
+
+    /// Recomputes this filter's coefficients for a new cutoff/Q, leaving
+    /// its running state (and `Bypass`-ness) untouched — a no-op on
+    /// `Bypass`, since nothing ever un-bypasses mid-voice.
+    fn set_cutoff(&mut self, cutoff_hz: f32, q: f32, sample_rate: u32) {
+        let Biquad::Active { kind, b0, b1, b2, a1, a2, .. } = self else { return };
         let omega = 2.0 * std::f32::consts::PI * cutoff_hz.max(20.0) / sample_rate as f32;
         let (sin_o, cos_o) = (omega.sin(), omega.cos());
         let alpha = sin_o / (2.0 * q.max(0.01));
         let a0 = 1.0 + alpha;
-        BiquadLowpass::Active {
-            b0: ((1.0 - cos_o) / 2.0) / a0,
-            b1: (1.0 - cos_o) / a0,
-            b2: ((1.0 - cos_o) / 2.0) / a0,
-            a1: (-2.0 * cos_o) / a0,
-            a2: (1.0 - alpha) / a0,
-            x1: 0.0,
-            x2: 0.0,
-            y1: 0.0,
-            y2: 0.0,
-        }
+        let (nb0, nb1, nb2) = match kind {
+            BiquadKind::Lowpass => (((1.0 - cos_o) / 2.0) / a0, ((1.0 - cos_o)) / a0, ((1.0 - cos_o) / 2.0) / a0),
+            BiquadKind::Highpass => (((1.0 + cos_o) / 2.0) / a0, (-(1.0 + cos_o)) / a0, ((1.0 + cos_o) / 2.0) / a0),
+            BiquadKind::Bandpass => ((alpha) / a0, 0.0, (-alpha) / a0),
+        };
+        *b0 = nb0;
+        *b1 = nb1;
+        *b2 = nb2;
+        *a1 = (-2.0 * cos_o) / a0;
+        *a2 = (1.0 - alpha) / a0;
     }
 
     fn process(&mut self, x: f32) -> f32 {
-        let BiquadLowpass::Active { b0, b1, b2, a1, a2, x1, x2, y1, y2 } = self else { return x };
+        let Biquad::Active { b0, b1, b2, a1, a2, x1, x2, y1, y2, .. } = self else { return x };
         let y = *b0 * x + *b1 * *x1 + *b2 * *x2 - *a1 * *y1 - *a2 * *y2;
         *x2 = *x1;
         *x1 = x;
@@ -371,11 +414,66 @@ impl BiquadLowpass {
     }
 }
 
+/// A voice's own filter-envelope state (`instrument::FilterShape`'s
+/// `env_depth`/`env_attack`/`env_decay`) — modulates the voice's `filter`
+/// cutoff over time rather than leaving it at its static base value,
+/// closing `docs/stage-11-plugin-system.md`'s "filter envelope parsed but
+/// not applied" scope cut. An attack→decay-to-zero shape (no sustain
+/// stage — SFZ's own `fileg` opcodes don't have one either), added to the
+/// base cutoff in cents so `depth_cents` can push the filter either open
+/// or closed from wherever the static knobs left it. Coefficients are
+/// only recomputed every `RECOMPUTE_EVERY` frames (a block update, the
+/// standard way real synths amortize a sweeping filter's trig cost)
+/// rather than every single sample.
+struct FilterEnv {
+    base_cutoff_hz: f32,
+    depth_cents: f32,
+    attack_frames: u64,
+    decay_frames: u64,
+    q: f32,
+    countdown: u32,
+}
+
+const FILTER_ENV_RECOMPUTE_EVERY: u32 = 32;
+
+impl FilterEnv {
+    fn new(base_cutoff_hz: f32, depth_cents: f32, attack_frames: u64, decay_frames: u64, q: f32) -> Self {
+        FilterEnv { base_cutoff_hz, depth_cents, attack_frames, decay_frames, q, countdown: 0 }
+    }
+
+    /// `0..1`: ramps up over `attack_frames`, then back down to `0` over
+    /// `decay_frames` — never sustains.
+    fn level_at(&self, frame: u64) -> f32 {
+        if frame < self.attack_frames {
+            frame as f32 / self.attack_frames.max(1) as f32
+        } else {
+            let into = frame - self.attack_frames;
+            if into >= self.decay_frames {
+                0.0
+            } else {
+                1.0 - into as f32 / self.decay_frames.max(1) as f32
+            }
+        }
+    }
+
+    /// Advances this voice's block countdown and, when it elapses,
+    /// recomputes `filter`'s cutoff for the envelope's level at `frame`.
+    fn tick(&mut self, frame: u64, filter: &mut Biquad, sample_rate: u32) {
+        if self.countdown == 0 {
+            let mod_cents = self.depth_cents * self.level_at(frame);
+            let cutoff = (self.base_cutoff_hz * 2f32.powf(mod_cents / 1200.0)).clamp(instrument::CUTOFF_MIN as f32, instrument::CUTOFF_MAX as f32);
+            filter.set_cutoff(cutoff, self.q, sample_rate);
+            self.countdown = FILTER_ENV_RECOMPUTE_EVERY;
+        }
+        self.countdown -= 1;
+    }
+}
+
 /// `Note::mod_x` (`0..1`) to a filter cutoff in Hz, logarithmic 50Hz–20kHz
 /// so the control feels even across its range (a linear Hz mapping would
 /// spend most of the knob's travel on frequencies nobody can hear the
 /// difference between). `1.0` (the default) lands at 20kHz, i.e.
-/// `BiquadLowpass::new`'s own "fully open" bypass range.
+/// `Biquad::new`'s own "fully open" bypass range.
 fn mod_x_to_cutoff_hz(mod_x: f64) -> f32 {
     const MIN_HZ: f32 = 50.0;
     const MAX_HZ: f32 = 20_000.0;
@@ -413,6 +511,10 @@ struct Voice {
     sample: Arc<SampleBuffer>,
     pos: f64,
     playback_rate: f64,
+    /// The output device's own sample rate — needed by `filter_env`'s
+    /// periodic coefficient recompute; everything else already bakes
+    /// this into `playback_rate` at construction instead.
+    out_sample_rate: u32,
     volume: f32,
     /// `0.0` = full left, `0.5` = center, `1.0` = full right (matches the
     /// project model's own pan convention, default `0.5`).
@@ -429,7 +531,20 @@ struct Voice {
     /// voice to release. `None` for every other kind of voice (step/
     /// piano-roll-scheduled, preview, metronome click).
     live_pitch: Option<i32>,
-    filter: BiquadLowpass,
+    filter: Biquad,
+    /// `Some` when this voice's filter has a time-varying cutoff
+    /// (`instrument::FilterShape`'s `env_depth != 0`) — ticked once per
+    /// frame in `render`, recomputing `filter`'s coefficients every
+    /// `FILTER_ENV_RECOMPUTE_EVERY` frames. `None` for a static-cutoff
+    /// filter (or no filter at all), which costs nothing extra per frame.
+    filter_env: Option<FilterEnv>,
+    /// `Some` when this voice's channel has Bloom's own insert-effects
+    /// chain switched on (`instrument::EffectsSettings::any_enabled`) —
+    /// routes this voice's render output into `audio::mod`'s per-channel
+    /// `ChannelFx` accumulator instead of straight to its bus. `None`
+    /// (every non-Bloom voice, and any Bloom voice with every effect off)
+    /// takes the direct-to-bus fast path unchanged.
+    effects: Option<Arc<EffectsSettings>>,
     /// Which `ChannelVoiceData` (by `Channel::id`) and `Note::color` this
     /// voice came from — `0`/`0` (never a real match, channel ids start
     /// at 1 and `0` is the default/no-color sentinel colliding with any
@@ -471,14 +586,17 @@ impl Voice {
         bus: u32,
         channel_id: u32,
         note_color: u32,
-        filter: BiquadLowpass,
+        filter: Biquad,
         loop_range: Option<(u64, u64)>,
+        filter_env: Option<FilterEnv>,
+        effects: Option<Arc<EffectsSettings>>,
     ) -> Self {
         let rate_correction = sample.sample_rate as f64 / out_sample_rate as f64;
         Voice {
             sample,
             pos: 0.0,
             playback_rate: pitch_rate * rate_correction,
+            out_sample_rate,
             volume,
             pan,
             envelope,
@@ -486,6 +604,8 @@ impl Voice {
             bus,
             live_pitch: None,
             filter,
+            filter_env,
+            effects,
             channel_id,
             note_color,
             slide: None,
@@ -500,7 +620,7 @@ impl Voice {
     /// neutral values instead of making every one of those call sites
     /// spell them out.
     fn new_plain(sample: Arc<SampleBuffer>, pitch_rate: f64, volume: f32, pan: f32, envelope: Envelope, out_sample_rate: u32, bus: u32) -> Self {
-        Self::new(sample, pitch_rate, volume, pan, envelope, out_sample_rate, bus, 0, 0, BiquadLowpass::bypass(), None)
+        Self::new(sample, pitch_rate, volume, pan, envelope, out_sample_rate, bus, 0, 0, Biquad::bypass(), None, None, None)
     }
 
     /// A live-held note (QWERTY keyboard-to-piano key-down): sustains at
@@ -519,13 +639,16 @@ impl Voice {
             sample,
             pos: 0.0,
             playback_rate,
+            out_sample_rate,
             volume,
             pan,
             envelope: Envelope::sustained(out_sample_rate),
             frames_played: 0,
             bus: 0,
             live_pitch: Some(pitch),
-            filter: BiquadLowpass::bypass(),
+            filter: Biquad::bypass(),
+            filter_env: None,
+            effects: None,
             channel_id: 0,
             note_color: 0,
             slide: None,
@@ -593,6 +716,9 @@ impl Voice {
         } else {
             s0
         };
+        if let Some(env) = &mut self.filter_env {
+            env.tick(self.frames_played, &mut self.filter, self.out_sample_rate);
+        }
         let sample_val = self.filter.process(s0 + (s1 - s0) * frac);
 
         let gain = env_gain * self.volume;
@@ -660,7 +786,7 @@ fn trigger_channel_step(ch: &ChannelVoiceData, step: i64, bpm: f64, out_sample_r
 
         let Some(sample) = ch.sample.clone() else { continue }; // see `ChannelVoiceData::sample`'s doc comment
         let pan = (ch.pan + (note.pan as f32 - 0.5)).clamp(0.0, 1.0);
-        let filter = BiquadLowpass::new(mod_x_to_cutoff_hz(note.mod_x), mod_y_to_q(note.mod_y), out_sample_rate);
+        let filter = Biquad::new(BiquadKind::Lowpass, mod_x_to_cutoff_hz(note.mod_x), mod_y_to_q(note.mod_y), out_sample_rate);
         // Loops the whole sample rather than `Envelope::ring`'s "stop at
         // the sample's own natural end": a Piano-Roll/step note's length
         // is author-controlled and routinely outlasts a short one-shot
@@ -680,6 +806,8 @@ fn trigger_channel_step(ch: &ChannelVoiceData, step: i64, bpm: f64, out_sample_r
             note.color,
             filter,
             loop_range,
+            None,
+            None,
         ));
     }
 }
@@ -708,7 +836,7 @@ fn region_loop_range(hit: &instrument::InstrumentHit, total_frames: u64) -> Opti
 }
 
 /// `shape.filter`'s resonance (SFZ's own dB-of-peak-gain unit) to this
-/// engine's `BiquadLowpass`'s linear RBJ `Q` — an approximation (`Q ≈
+/// engine's `Biquad`'s linear RBJ `Q` — an approximation (`Q ≈
 /// 10^(dB/20)`, the standard relationship between a resonant peak's gain
 /// in dB and a 2-pole filter's linear Q), not an exact port of Web
 /// Audio's own `BiquadFilterNode.Q` semantics (the engine this was
@@ -718,6 +846,26 @@ fn resonance_db_to_q(db: f64) -> f32 {
     (10f64.powf(db / 20.0) as f32).clamp(0.5, 20.0)
 }
 
+/// `shape.filter` to a real filter node plus, when its own envelope
+/// depth is non-zero, the `FilterEnv` that sweeps its cutoff over time —
+/// shared by `trigger_instrument_note` and `trigger_live_note` (and their
+/// own `*_for` closures below, since every hit of one note/preset layer
+/// shares the same filter settings, just a fresh running `Biquad`/
+/// `FilterEnv` instance each).
+fn instrument_filter_for(f: &instrument::FilterShape, out_sample_rate: u32) -> (Biquad, Option<FilterEnv>) {
+    let q = resonance_db_to_q(f.resonance);
+    let kind = BiquadKind::from(f.filter_type);
+    let filter = Biquad::new(kind, f.cutoff as f32, q, out_sample_rate);
+    let filter_env = if f.env_depth != 0.0 {
+        let attack_frames = (f.env_attack * out_sample_rate as f64) as u64;
+        let decay_frames = (f.env_decay * out_sample_rate as f64) as u64;
+        Some(FilterEnv::new(f.cutoff as f32, f.env_depth as f32, attack_frames, decay_frames, q))
+    } else {
+        None
+    };
+    (filter, filter_env)
+}
+
 /// Builds every voice one instrument (Bloom-assigned-and-on) channel's
 /// note triggers — either its loaded preset's matching regions
 /// (`instrument::preset_hits`, one voice per layered region), or, with no
@@ -725,16 +873,11 @@ fn resonance_db_to_q(db: f64) -> f32 {
 /// envelope/filter/tune (`instrument::sample_hit`). Always a full ADSR
 /// envelope (`Envelope::adsr`) with a real attack stage, unlike the
 /// fixed-shape/no-attack envelope a plain sample channel's notes get.
-///
-/// Deliberately simplified versus Allodium-tauri's own engine (noted,
-/// not silently dropped — see `docs/stage-11-plugin-system.md`): the
-/// filter envelope's own attack/decay/depth (`shape.filter.env_*`) are
-/// parsed and stored but not yet applied — only the static base cutoff/
-/// resonance plays, same as this engine's pre-existing per-note mod X/Y
-/// filter already does (it has no time-varying coefficient path at all).
-/// Highpass/bandpass filter types fall back to unfiltered (`BiquadLowpass`
-/// is a lowpass-only topology); only `FilterType::Lowpass` actually
-/// filters today.
+/// The static base cutoff/resonance plays through whichever `BiquadKind`
+/// the preset/channel asked for (lowpass/highpass/bandpass, all real now
+/// — `docs/stage-11-plugin-system.md`'s own "standard VCF" follow-up),
+/// swept over time by `instrument_filter_for`'s `FilterEnv` whenever the
+/// filter envelope's own depth is non-zero.
 fn trigger_instrument_note(
     ch: &ChannelVoiceData,
     inst: &InstrumentVoiceData,
@@ -747,14 +890,9 @@ fn trigger_instrument_note(
     let shape = instrument::instrument_shape(&inst.settings, inst.preset.as_deref());
     let pitch = note.pitch as f64 + note.fine_pitch / 100.0;
     let pan = (ch.pan + (note.pan as f32 - 0.5) + shape.pan as f32).clamp(0.0, 1.0);
-    let filter = match shape.filter {
-        Some(f) if f.filter_type == instrument::FilterType::Lowpass => {
-            BiquadLowpass::new(f.cutoff as f32, resonance_db_to_q(f.resonance), out_sample_rate)
-        }
-        _ => BiquadLowpass::bypass(),
-    };
     let gain_mul = 10f64.powf(shape.gain_db / 20.0) as f32;
     let envelope_for = || Envelope::adsr(duration_frames, shape.attack, shape.decay, shape.sustain, shape.release, out_sample_rate);
+    let effects = inst.settings.effects.any_enabled().then(|| Arc::new(inst.settings.effects.clone()));
 
     match &inst.preset {
         Some(preset) => {
@@ -762,6 +900,10 @@ fn trigger_instrument_note(
             for hit in instrument::preset_hits(preset, pitch, note.velocity, &shape, rand) {
                 let Some(sample) = inst.region_samples.get(&hit.path) else { continue };
                 let total_frames = sample.frame_count();
+                let (filter, filter_env) = match &shape.filter {
+                    Some(f) => instrument_filter_for(f, out_sample_rate),
+                    None => (Biquad::bypass(), None),
+                };
                 voices.push(Voice::new(
                     sample.clone(),
                     hit.rate,
@@ -772,8 +914,10 @@ fn trigger_instrument_note(
                     ch.bus,
                     ch.id,
                     note.color,
-                    filter.clone(),
+                    filter,
                     region_loop_range(&hit, total_frames),
+                    filter_env,
+                    effects.clone(),
                 ));
             }
         }
@@ -781,6 +925,10 @@ fn trigger_instrument_note(
             let Some(sample) = ch.sample.clone() else { return };
             let rate = pitch_to_playback_rate(note.pitch) * cents_to_rate_multiplier(note.fine_pitch);
             let hit = instrument::sample_hit(rate, &shape);
+            let (filter, filter_env) = match &shape.filter {
+                Some(f) => instrument_filter_for(f, out_sample_rate),
+                None => (Biquad::bypass(), None),
+            };
             voices.push(Voice::new(
                 sample.clone(),
                 hit.rate,
@@ -793,6 +941,8 @@ fn trigger_instrument_note(
                 note.color,
                 filter,
                 Some((0, sample.frame_count())),
+                filter_env,
+                effects,
             ));
         }
     }
@@ -829,14 +979,9 @@ fn trigger_live_note(
 
     let shape = instrument::instrument_shape(&inst.settings, inst.preset.as_deref());
     let pan = (pan + shape.pan as f32).clamp(0.0, 1.0);
-    let filter = match shape.filter {
-        Some(f) if f.filter_type == instrument::FilterType::Lowpass => {
-            BiquadLowpass::new(f.cutoff as f32, resonance_db_to_q(f.resonance), out_sample_rate)
-        }
-        _ => BiquadLowpass::bypass(),
-    };
     let gain_mul = 10f64.powf(shape.gain_db / 20.0) as f32;
     let envelope_for = || Envelope::adsr_sustained(shape.attack, shape.decay, shape.sustain, shape.release, out_sample_rate);
+    let effects = inst.settings.effects.any_enabled().then(|| Arc::new(inst.settings.effects.clone()));
 
     match &inst.preset {
         Some(preset) => {
@@ -844,6 +989,10 @@ fn trigger_live_note(
             for hit in instrument::preset_hits(preset, pitch as f64, 1.0, &shape, rand) {
                 let Some(hit_sample) = inst.region_samples.get(&hit.path) else { continue };
                 let total_frames = hit_sample.frame_count();
+                let (filter, filter_env) = match &shape.filter {
+                    Some(f) => instrument_filter_for(f, out_sample_rate),
+                    None => (Biquad::bypass(), None),
+                };
                 let mut voice = Voice::new(
                     hit_sample.clone(),
                     hit.rate,
@@ -854,8 +1003,10 @@ fn trigger_live_note(
                     0,
                     0,
                     0,
-                    filter.clone(),
+                    filter,
                     region_loop_range(&hit, total_frames),
+                    filter_env,
+                    effects.clone(),
                 );
                 voice.live_pitch = Some(pitch);
                 voices.push(voice);
@@ -864,6 +1015,10 @@ fn trigger_live_note(
         None => {
             let Some(sample) = sample else { return };
             let hit = instrument::sample_hit(pitch_to_playback_rate(pitch), &shape);
+            let (filter, filter_env) = match &shape.filter {
+                Some(f) => instrument_filter_for(f, out_sample_rate),
+                None => (Biquad::bypass(), None),
+            };
             let mut voice = Voice::new(
                 sample.clone(),
                 hit.rate,
@@ -876,6 +1031,8 @@ fn trigger_live_note(
                 0,
                 filter,
                 Some((0, sample.frame_count())),
+                filter_env,
+                effects,
             );
             voice.live_pitch = Some(pitch);
             voices.push(voice);
@@ -1379,6 +1536,20 @@ impl AudioEngine {
         // no per-sample allocation.
         let mut bus_l: Vec<f32> = vec![0.0];
         let mut bus_r: Vec<f32> = vec![0.0];
+        // One `ChannelFx` per Bloom channel id that's ever had an insert
+        // effect enabled — inserted lazily, kept alive for the engine's
+        // whole life afterwards (even once every effect on that channel
+        // gets switched back off) so a delay/reverb tail already ringing
+        // out never gets silently reset by an unrelated settings edit.
+        let mut channel_fx: HashMap<u32, ChannelFx> = HashMap::new();
+        // This frame's per-channel accumulator for any voice whose
+        // channel has effects enabled (`Voice::effects`) — cleared every
+        // frame, reused across frames (no per-frame allocation once
+        // warmed up). Tiny by construction: only as many entries as
+        // distinct fx-enabled channels have a voice ringing *this* frame,
+        // so a linear scan to find/insert a channel's entry is cheaper
+        // than hashing for the common case of zero or one.
+        let mut fx_accum: Vec<(u32, u32, f32, f32, Arc<EffectsSettings>)> = Vec::new();
 
         let stream = build_output_stream_for(
             &device,
@@ -1534,15 +1705,41 @@ impl AudioEngine {
                         for x in bus_r.iter_mut() {
                             *x = 0.0;
                         }
+                        fx_accum.clear();
                         voices.retain_mut(|v| {
                             let mut l = 0.0f32;
                             let mut r = 0.0f32;
                             let alive = v.render(&mut l, &mut r);
-                            let idx = bus_index(&buses, v.bus, master_idx);
-                            bus_l[idx] += l;
-                            bus_r[idx] += r;
+                            match &v.effects {
+                                // Bloom's own insert-effects chain is on
+                                // for this voice's channel — route into
+                                // this frame's per-channel accumulator
+                                // instead of straight to its bus, so the
+                                // whole channel's voices get summed
+                                // *before* the effects chain runs once on
+                                // the result (not once per voice).
+                                Some(effects) => match fx_accum.iter_mut().find(|e| e.0 == v.channel_id) {
+                                    Some(entry) => {
+                                        entry.2 += l;
+                                        entry.3 += r;
+                                    }
+                                    None => fx_accum.push((v.channel_id, v.bus, l, r, effects.clone())),
+                                },
+                                None => {
+                                    let idx = bus_index(&buses, v.bus, master_idx);
+                                    bus_l[idx] += l;
+                                    bus_r[idx] += r;
+                                }
+                            }
                             alive
                         });
+                        for (channel_id, bus, l, r, effects) in fx_accum.drain(..) {
+                            let fx = channel_fx.entry(channel_id).or_insert_with(|| ChannelFx::new(out_sample_rate));
+                            let (l, r) = fx.process(l, r, &effects, out_sample_rate);
+                            let idx = bus_index(&buses, bus, master_idx);
+                            bus_l[idx] += l;
+                            bus_r[idx] += r;
+                        }
 
                         // Mix every non-Master bus's own volume/pan/mute
                         // down into Master — a channel routed straight to
@@ -1973,8 +2170,10 @@ mod voice_loop_tests {
             0,
             0,
             0,
-            BiquadLowpass::bypass(),
+            Biquad::bypass(),
             Some((0, sample.frame_count())),
+            None,
+            None,
         );
         let (mut l, mut r) = (0.0f32, 0.0f32);
         let mut still_alive_near_end = false;
@@ -2002,7 +2201,7 @@ mod voice_loop_tests {
     fn a_ring_one_shot_still_stops_at_its_own_sample_end_not_looping() {
         let sample = tiny_sample();
         let mut voice =
-            Voice::new(sample.clone(), 1.0, 1.0, 0.5, Envelope::ring(48000), 48000, 0, 0, 0, BiquadLowpass::bypass(), None);
+            Voice::new(sample.clone(), 1.0, 1.0, 0.5, Envelope::ring(48000), 48000, 0, 0, 0, Biquad::bypass(), None, None, None);
         let (mut l, mut r) = (0.0f32, 0.0f32);
         let mut frames = 0;
         while voice.render(&mut l, &mut r) {
@@ -2012,6 +2211,116 @@ mod voice_loop_tests {
             }
         }
         assert!(frames > 0 && frames <= sample.frame_count() as usize);
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    /// Feeds a filter white-noise-ish alternating `[-1, 1, -1, 1, ...]`
+    /// (all its energy right at Nyquist) and returns the output's peak
+    /// absolute value once it's settled — the standard way to probe
+    /// whether a filter is actually attenuating high frequencies, without
+    /// needing an FFT in a unit test.
+    fn high_freq_response(mut filter: Biquad) -> f32 {
+        let mut peak = 0.0f32;
+        for i in 0..200 {
+            let x = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let y = filter.process(x);
+            if i > 100 {
+                peak = peak.max(y.abs());
+            }
+        }
+        peak
+    }
+
+    #[test]
+    fn a_lowpass_attenuates_high_frequencies_more_than_bypass() {
+        let lp = Biquad::new(BiquadKind::Lowpass, 500.0, 0.707, 48_000);
+        let bypass = high_freq_response(Biquad::bypass());
+        let filtered = high_freq_response(lp);
+        assert!(filtered < bypass * 0.5, "a 500Hz lowpass should cut a near-Nyquist tone hard: {filtered} vs bypass {bypass}");
+    }
+
+    /// Closes `docs/stage-11-plugin-system.md`'s "Highpass/bandpass
+    /// filter types fall back to unfiltered" scope cut: a highpass with a
+    /// cutoff *above* the probe frequency should instead attenuate it
+    /// (the mirror image of the lowpass case above).
+    fn low_freq_response(mut filter: Biquad) -> f32 {
+        let mut peak = 0.0f32;
+        for i in 0..2000 {
+            let x = (2.0 * std::f32::consts::PI * 20.0 * i as f32 / 48_000.0).sin();
+            let y = filter.process(x);
+            if i > 1500 {
+                peak = peak.max(y.abs());
+            }
+        }
+        peak
+    }
+
+    #[test]
+    fn a_highpass_attenuates_low_frequencies() {
+        let hp = Biquad::new(BiquadKind::Highpass, 2000.0, 0.707, 48_000);
+        let bypass = low_freq_response(Biquad::bypass());
+        let filtered = low_freq_response(hp);
+        assert!(filtered < bypass * 0.5, "a 2kHz highpass should cut a 20Hz tone hard: {filtered} vs bypass {bypass}");
+    }
+
+    #[test]
+    fn set_cutoff_preserves_running_state_instead_of_resetting_it() {
+        let mut f = Biquad::new(BiquadKind::Lowpass, 500.0, 0.707, 48_000);
+        for i in 0..50 {
+            f.process(if i % 2 == 0 { 1.0 } else { -1.0 });
+        }
+        let Biquad::Active { x1, y1, .. } = f else { panic!("should be active, not bypassed") };
+        f.set_cutoff(1000.0, 1.0, 48_000);
+        let Biquad::Active { x1: x1_after, y1: y1_after, .. } = f else { panic!("should still be active") };
+        assert_eq!(x1, x1_after, "recomputing coefficients must not touch the running sample history");
+        assert_eq!(y1, y1_after);
+    }
+
+    #[test]
+    fn filter_env_level_ramps_up_then_decays_to_zero_with_no_sustain() {
+        let env = FilterEnv::new(1000.0, 4800.0, 480, 4800, 1.0); // 10ms attack, 100ms decay @ 48kHz
+        assert_eq!(env.level_at(0), 0.0);
+        let mid_attack = env.level_at(240);
+        assert!(mid_attack > 0.0 && mid_attack < 1.0);
+        let peak = env.level_at(480);
+        assert!((peak - 1.0).abs() < 1e-6, "level should peak right at the attack/decay boundary");
+        assert!(env.level_at(480 + 4800) <= 1e-6, "an AD envelope with no sustain stage must decay all the way to 0");
+    }
+
+    #[test]
+    fn a_voice_with_filter_env_sweeps_its_cutoff_over_time() {
+        // A 3kHz sine — deliberately *not* exactly at Nyquist: a lowpass's
+        // numerator has a built-in double zero at Nyquist (`b1 == 2*b0`),
+        // so an exact Nyquist-alternating probe signal would read as
+        // "decaying to zero" regardless of cutoff, for a reason that has
+        // nothing to do with the envelope sweep this test actually wants
+        // to observe.
+        let data: Vec<f32> = (0..48_000).map(|i| (2.0 * std::f32::consts::PI * 3000.0 * i as f32 / 48_000.0).sin()).collect();
+        let sample = Arc::new(SampleBuffer { channels: 1, sample_rate: 48_000, data });
+        let filter = Biquad::new(BiquadKind::Lowpass, 200.0, 0.707, 48_000);
+        // Positive depth opens the filter from 200Hz up towards much
+        // brighter over the attack stage, so a 3kHz tone should pass
+        // through noticeably less attenuated later on.
+        let filter_env = FilterEnv::new(200.0, 4800.0, 3200, 48_000, 0.707);
+        let mut voice =
+            Voice::new(sample, 1.0, 1.0, 0.5, Envelope::ring(48_000), 48_000, 0, 0, 0, filter, None, Some(filter_env), None);
+        let (mut l, mut r) = (0.0f32, 0.0f32);
+        let mut peak_over = |v: &mut Voice, n: usize| -> f32 {
+            let mut peak = 0.0f32;
+            for _ in 0..n {
+                l = 0.0;
+                v.render(&mut l, &mut r);
+                peak = peak.max(l.abs());
+            }
+            peak
+        };
+        let early = peak_over(&mut voice, 200);
+        let late = peak_over(&mut voice, 1500);
+        assert!(late > early * 1.5, "an opening filter envelope should pass noticeably more of a 3kHz tone later on: {early} -> {late}");
     }
 }
 

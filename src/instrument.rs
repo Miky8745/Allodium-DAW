@@ -22,5 +22,5 @@ mod voice_shape;
 pub use preset_loader::{forget_presets, list_presets, load_preset};
 pub use region_select::{presets_samples, select_regions, velocity_gain, xorshift_rand01};
 pub use sfz::{SfzInstrument, SfzLoop, SfzRegion, parse_sfz, preset_name_from_path};
-pub use types::{CUTOFF_MAX, CUTOFF_MIN, FilterType, InstrumentSettings, MACRO_COUNT, MacrosXml};
+pub use types::{CUTOFF_MAX, CUTOFF_MIN, EffectsSettings, FilterType, InstrumentSettings, MACRO_COUNT, MacrosXml};
 pub use voice_shape::{FilterShape, InstrumentHit, VoiceShape, instrument_shape, preset_defaults, preset_hits, sample_hit};
