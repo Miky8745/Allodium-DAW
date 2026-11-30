@@ -28,6 +28,17 @@
 //! (noted, not silently dropped): no preset-browser search/rescan, no
 //! `EnvelopeGraph` visualization, macro knobs show their preset-provided
 //! label but not its live modulation amount.
+//!
+//! Browsing is now primarily a name-plate with prev/next arrows
+//! (`preset_nav`) that cycles every preset regardless of category, plus a
+//! row of per-category icon tabs (`category_tab`) that jumps straight to
+//! that category's first preset — the always-visible list from the first
+//! pass (`preset_list_div`, still here) is secondary now, collapsed by
+//! default behind a "Browse" toggle (`ChannelRack::bloom_browser_collapsed`)
+//! rather than permanently occupying a sidebar. The envelope and filter
+//! knobs that used to live in two separate boxed sections are now one flat
+//! "Shape" strip, closer to how a single-screen instrument reads at a
+//! glance than two stacked panels.
 
 use gpui::assets::IconName;
 use gpui::component::button::{Button, ButtonVariants, Toggle, ToggleGroup, ToggleVariants};
@@ -48,6 +59,28 @@ use crate::widgets::dial;
 /// (`channel_rack/row.rs`'s sample-box tint + `Flower2` icon), mirroring
 /// `file_browser::IDENTITY_COLOR`'s own per-panel-identity convention.
 pub const IDENTITY_COLOR: Hsla = Hsla { h: 132.0 / 360.0, s: 0.45, l: 0.58, a: 1.0 };
+
+/// A preset path's category — its first folder level under
+/// `data/plugins/bloom/` (`preset_loader::list_presets`'s own doc
+/// comment on what that grouping means).
+fn category_of(path: &str) -> &str {
+    path.rsplit('/').nth(1).unwrap_or("")
+}
+
+/// One icon per starter category (`data/plugins/bloom/README.md`'s own
+/// list) so the tab row reads at a glance instead of as plain text;
+/// anything else (a user's own installed category) falls back to a
+/// generic note icon rather than guessing.
+fn category_icon(category: &str) -> IconName {
+    match category {
+        "Bass" => IconName::Guitar,
+        "Synth Lead" => IconName::AudioWaveform,
+        "Drums" => IconName::Drum,
+        "Pads" => IconName::Wind,
+        "Keys" => IconName::Piano,
+        _ => IconName::Music,
+    }
+}
 
 /// Every param this window's dials can touch — mirrors
 /// `channel_rack/drag.rs`'s own `ParamKind` (channel pan/volume), just
@@ -308,18 +341,36 @@ pub fn render(channel_id: u32, rack: &Entity<ChannelRack>, cx: &mut App) -> impl
             remove_rack.update(cx, |r, cx| r.remove_plugin(channel_id, cx));
         }));
 
-    let amp = section("Amp envelope").child(
-        div()
-            .flex()
-            .gap_4()
-            .child(param_dial(channel_id, InstrumentParam::Attack, rack, &inst, DIAL_SIZE))
-            .child(param_dial(channel_id, InstrumentParam::Decay, rack, &inst, DIAL_SIZE))
-            .child(param_dial(channel_id, InstrumentParam::Sustain, rack, &inst, DIAL_SIZE))
-            .child(param_dial(channel_id, InstrumentParam::Release, rack, &inst, DIAL_SIZE)),
-    );
-
+    // One flat strip for both the envelope and the filter — the two used
+    // to be their own boxed sections; reading every shaping knob off a
+    // single row is closer to how a compact single-screen instrument
+    // feels than hunting across two stacked panels for it.
     let filter_type_rack = rack.clone();
-    let filter = section("Filter")
+    let shape = section("Shape")
+        .child(
+            div()
+                .flex()
+                .items_end()
+                .gap_5()
+                .child(
+                    div()
+                        .flex()
+                        .gap_4()
+                        .child(param_dial(channel_id, InstrumentParam::Attack, rack, &inst, DIAL_SIZE))
+                        .child(param_dial(channel_id, InstrumentParam::Decay, rack, &inst, DIAL_SIZE))
+                        .child(param_dial(channel_id, InstrumentParam::Sustain, rack, &inst, DIAL_SIZE))
+                        .child(param_dial(channel_id, InstrumentParam::Release, rack, &inst, DIAL_SIZE)),
+                )
+                .child(div().w(px(1.0)).h(px(DIAL_SIZE + 24.0)).bg(theme::BORDER))
+                .child(
+                    div()
+                        .flex()
+                        .gap_4()
+                        .child(param_dial(channel_id, InstrumentParam::Cutoff, rack, &inst, DIAL_SIZE))
+                        .child(param_dial(channel_id, InstrumentParam::Resonance, rack, &inst, DIAL_SIZE))
+                        .child(param_dial(channel_id, InstrumentParam::Tune, rack, &inst, DIAL_SIZE)),
+                ),
+        )
         .child(
             ToggleGroup::new("bloom-filter-type")
                 .outline()
@@ -339,14 +390,6 @@ pub fn render(channel_id: u32, rack: &Entity<ChannelRack>, cx: &mut App) -> impl
                     };
                     filter_type_rack.update(cx, |r, cx| r.update_instrument(channel_id, cx, |i| i.filter_type = next));
                 }),
-        )
-        .child(
-            div()
-                .flex()
-                .gap_4()
-                .child(param_dial(channel_id, InstrumentParam::Cutoff, rack, &inst, DIAL_SIZE))
-                .child(param_dial(channel_id, InstrumentParam::Resonance, rack, &inst, DIAL_SIZE))
-                .child(param_dial(channel_id, InstrumentParam::Tune, rack, &inst, DIAL_SIZE)),
         )
         .when(inst.filter_type != FilterType::Lowpass, |d| {
             d.child(
@@ -375,10 +418,140 @@ pub fn render(channel_id: u32, rack: &Entity<ChannelRack>, cx: &mut App) -> impl
                 .child(div().text_size(px(8.0)).text_color(theme::accent_dim()).child(label)),
         );
     }
-    let macros = section("Macros").child(macros_grid);
+    let macros = section("Mods").child(macros_grid);
 
     let presets_rack = rack.clone();
     let preset_list = instrument::list_presets();
+
+    // The category tab row — one icon per first-folder-level category
+    // found in `preset_list` (already alphabetically grouped by
+    // `list_presets`), deduplicated in that same order. Clicking one
+    // jumps straight to that category's first preset, same shortcut a
+    // name-plate-and-arrows browser leans on instead of always showing
+    // the full list.
+    let mut categories: Vec<(String, String)> = Vec::new();
+    for path in &preset_list {
+        let cat = category_of(path).to_string();
+        if !categories.iter().any(|(c, _)| *c == cat) {
+            categories.push((cat, path.clone()));
+        }
+    }
+    let active_category = if inst.preset_path.is_empty() { String::new() } else { category_of(&inst.preset_path).to_string() };
+    let mut category_tabs = div().flex().gap_2();
+    for (cat_idx, (cat, first_path)) in categories.iter().enumerate() {
+        let is_active = *cat == active_category;
+        let tabs_rack = presets_rack.clone();
+        let jump_path = first_path.clone();
+        let cat_label = cat.clone();
+        category_tabs = category_tabs.child(
+            div()
+                .id(("bloom-category", cat_idx))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_1p5()
+                .rounded(theme::RADIUS_SM)
+                .cursor_pointer()
+                .when(is_active, |d| d.bg(IDENTITY_COLOR.alpha(0.18)))
+                .hover(|s| s.bg(theme::BTN_HOVER))
+                .child(Icon::new(category_icon(cat)).small().text_color(if is_active { IDENTITY_COLOR } else { theme::BTN_TEXT.alpha(0.75) }))
+                .child(
+                    div()
+                        .text_size(px(8.0))
+                        .when(is_active, |d| d.text_color(IDENTITY_COLOR).font_weight(gpui::FontWeight::BOLD))
+                        .when(!is_active, |d| d.text_color(theme::BTN_TEXT.alpha(0.7)))
+                        .child(cat_label),
+                )
+                .on_click(move |_: &ClickEvent, _, cx| {
+                    tabs_rack.update(cx, |r, cx| r.apply_preset(channel_id, &jump_path, cx));
+                }),
+        );
+    }
+
+    // The name-plate-and-arrows nav — cycles every preset in `preset_list`
+    // regardless of category, wrapping at either end, so flipping through
+    // sounds doesn't need the list open at all.
+    let current_idx = preset_list.iter().position(|p| *p == inst.preset_path);
+    let nav_rack_prev = presets_rack.clone();
+    let nav_rack_next = presets_rack.clone();
+    let prev_path = current_idx.and_then(|i| preset_list.get((i + preset_list.len() - 1) % preset_list.len().max(1)).cloned());
+    let next_path = current_idx.and_then(|i| preset_list.get((i + 1) % preset_list.len().max(1)).cloned());
+    let display_name =
+        if inst.preset_path.is_empty() { "No preset".to_string() } else { instrument::preset_name_from_path(&inst.preset_path) };
+    let browser_collapsed = rack.read(cx).bloom_browser_collapsed(channel_id);
+    let browser_toggle_rack = rack.clone();
+    let preset_nav = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .flex_1()
+        .child(
+            div()
+                .id("bloom-preset-prev")
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(22.0))
+                .rounded(theme::RADIUS_SM)
+                .cursor_pointer()
+                .when(prev_path.is_none(), |d| d.opacity(0.35))
+                .hover(|s| s.bg(theme::BTN_HOVER))
+                .child(Icon::new(IconName::ChevronLeft).small())
+                .on_click(move |_: &ClickEvent, _, cx| {
+                    if let Some(p) = prev_path.clone() {
+                        nav_rack_prev.update(cx, |r, cx| r.apply_preset(channel_id, &p, cx));
+                    }
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .child(div().text_size(px(13.0)).font_weight(gpui::FontWeight::BOLD).text_color(theme::MAIN_TEXT).child(display_name))
+                .when(!active_category.is_empty(), |d| {
+                    d.child(div().text_size(px(8.5)).text_color(IDENTITY_COLOR).child(active_category.to_uppercase()))
+                }),
+        )
+        .child(
+            div()
+                .id("bloom-preset-next")
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(22.0))
+                .rounded(theme::RADIUS_SM)
+                .cursor_pointer()
+                .when(next_path.is_none(), |d| d.opacity(0.35))
+                .hover(|s| s.bg(theme::BTN_HOVER))
+                .child(Icon::new(IconName::ChevronRight).small())
+                .on_click(move |_: &ClickEvent, _, cx| {
+                    if let Some(p) = next_path.clone() {
+                        nav_rack_next.update(cx, |r, cx| r.apply_preset(channel_id, &p, cx));
+                    }
+                }),
+        )
+        .child(Button::new("bloom-browse").small().outline().label(if browser_collapsed { "Browse" } else { "Hide list" }).on_click(
+            move |_, _, cx| {
+                browser_toggle_rack.update(cx, |r, cx| r.toggle_bloom_browser(channel_id, cx));
+            },
+        ));
+
+    let browser_bar = div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .p_2()
+        .rounded(theme::RADIUS_MD)
+        .bg(theme::BG_PANEL)
+        .border_1()
+        .border_color(theme::BORDER)
+        .child(category_tabs)
+        .child(div().w(px(1.0)).h(px(28.0)).bg(theme::BORDER))
+        .child(preset_nav);
     let mut preset_list_div = div().flex().flex_col().gap_1().max_h(px(480.0)).overflow_y_scrollbar();
     let mut last_category = String::new();
     for (preset_idx, path) in preset_list.iter().enumerate() {
@@ -467,6 +640,13 @@ pub fn render(channel_id: u32, rack: &Entity<ChannelRack>, cx: &mut App) -> impl
             }
         })
         .child(header)
-        .child(div().flex().gap_3().child(presets).child(div().flex().flex_col().gap_3().flex_1().child(amp).child(filter).child(macros)))
+        .child(browser_bar)
+        .child(
+            div()
+                .flex()
+                .gap_3()
+                .when(!browser_collapsed, |d| d.child(presets))
+                .child(div().flex().flex_col().gap_3().flex_1().child(shape).child(macros)),
+        )
         .into_any_element()
 }

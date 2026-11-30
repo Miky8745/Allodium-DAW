@@ -90,17 +90,17 @@ mod tests {
     use super::*;
     use crate::instrument::presets_samples;
 
-    /// Pins the bundled starter presets actually working end to end
-    /// (`list_presets` finds them, `load_preset` parses them, and every
-    /// region's `sample=` path — adjusted from Allodium-tauri's own
-    /// `../../samples/...` to this repo's `../../samples/Old Samples/...`
-    /// layout — resolves to a real file on disk) rather than trusting
-    /// that by eye. Runs from the crate root (`cargo test`'s own cwd),
-    /// same assumption the whole app already makes.
+    /// Pins the bundled presets actually working end to end (`list_presets`
+    /// finds them, `load_preset` parses them, and every region's `sample=`
+    /// path — adjusted from Allodium-tauri's own `../../samples/...` to
+    /// this repo's `../../../samples/Old Samples/...` layout — resolves to
+    /// a real file on disk) rather than trusting that by eye. Runs from
+    /// the crate root (`cargo test`'s own cwd), same assumption the whole
+    /// app already makes.
     #[test]
     fn every_bundled_preset_parses_and_its_samples_exist_on_disk() {
         let presets = list_presets();
-        assert!(presets.len() >= 5, "expected at least the 5 curated starter presets, found {}", presets.len());
+        assert!(presets.len() >= 100, "expected the full generated preset bundle, found {}", presets.len());
         for path in &presets {
             let inst = load_preset(path).unwrap_or_else(|| panic!("failed to load bundled preset {path}"));
             assert!(!inst.regions.is_empty(), "{path} parsed with zero regions");

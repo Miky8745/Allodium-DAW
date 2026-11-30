@@ -8,7 +8,13 @@ set_cc1=110
 set_cc3=0
 set_cc4=40
 
+// `loop_mode=one_shot`: both piano samples are shorter than this preset's
+// own decay+release tail (piano01.ogg especially, ~0.9s against a ~1.75s
+// envelope) — without it, the engine's loop-range fallback for anything
+// not explicitly one-shot wraps back to frame 0 and replays the hammer
+// strike while the note is still ringing out.
 <global>
+loop_mode=one_shot
 ampeg_attack=0.002 ampeg_decay=1.5 ampeg_sustain=55 ampeg_release=0.25
 fil_type=lpf_2p cutoff=600
 cutoff_oncc1=6000

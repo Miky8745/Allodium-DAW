@@ -181,6 +181,11 @@ pub struct ChannelRack {
     /// `ChannelRack` through its `Entity` handle, independent of
     /// whatever `self.drag` is doing.
     instrument_drag: Option<crate::instrument_window::InstrumentParamDrag>,
+    /// Channels whose Bloom window has its preset list collapsed —
+    /// absent (the default) means expanded. FLEX keeps its own preset
+    /// browser tucked away behind the name/arrows nav most of the time;
+    /// this mirrors that without forcing it closed for every session.
+    bloom_browser_collapsed: HashSet<u32>,
 }
 
 impl ChannelRack {
@@ -265,6 +270,7 @@ impl ChannelRack {
             painting_step: false,
             autosave: true,
             instrument_drag: None,
+            bloom_browser_collapsed: HashSet::new(),
         };
         rack.push_snapshot();
         rack
@@ -683,6 +689,17 @@ impl ChannelRack {
 
     pub fn reset_instrument_param(&mut self, channel_id: u32, param: crate::instrument_window::InstrumentParam, cx: &mut Context<Self>) {
         self.update_instrument(channel_id, cx, |inst| param.set(inst, param.default_value()));
+    }
+
+    pub fn bloom_browser_collapsed(&self, channel_id: u32) -> bool {
+        self.bloom_browser_collapsed.contains(&channel_id)
+    }
+
+    pub fn toggle_bloom_browser(&mut self, channel_id: u32, cx: &mut Context<Self>) {
+        if !self.bloom_browser_collapsed.remove(&channel_id) {
+            self.bloom_browser_collapsed.insert(channel_id);
+        }
+        cx.notify();
     }
 
     pub fn toggle_play(&mut self, cx: &mut Context<Self>) {

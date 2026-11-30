@@ -112,22 +112,21 @@ decides when a voice actually ends. Covered by `audio::voice_loop_tests`.
 
 ## Bundled presets
 
-Five starter presets (`data/plugins/bloom/`), one per category — Bass
-("Acid Bass"), Synth Lead ("Saw Lead"), Drums ("Basic Kit"), Pads
-("Analog Pad"), Keys ("Soft Piano") — copied from `Allodium-tauri/data/
-instruments/`, with every `sample=` path adjusted from its own `../../
-samples/...` to this repo's `../../samples/Old Samples/...` layout (this
-repo's bundled LMMS samples sit one folder deeper than the original's).
+132 presets (`data/plugins/bloom/`) across 15 categories. Four are
+hand-written starter presets, one per category not otherwise covered by the
+generated set — Bass ("Acid Bass"), Synth Lead ("Saw Lead"), Drums ("Basic
+Kit"), Keys ("Soft Piano") — copied from `Allodium-tauri/data/instruments/`,
+with every `sample=` path adjusted from its own `../../samples/...` to this
+repo's `../../../samples/Old Samples/...` layout (this repo's preset root
+sits one folder deeper than the original's, and its bundled LMMS samples sit
+one folder deeper again). The other 128 come from `scripts/gen-bundled-
+presets.py`, a straight port of Allodium-tauri's own script of the same
+name (same generator tables) pointed at this repo's own preset root and
+sample layout — re-running it after editing the tables rewrites (and prunes)
+only the presets it generates; the four hand-written ones are untouched.
 Pinned by a test (`instrument::preset_loader`'s own module tests) that
 every bundled preset actually parses and every region's sample resolves to
 a real file on disk — not just eyeballed.
-
-**Not done**: the original's full ~140-preset bundle. Only `sample=` paths
-needed adjusting (not the presets' own envelope/filter/macro content), but
-doing that by hand one file at a time for 140 files wasn't worth it this
-session — scripting the same adjustment `gen-bundled-presets.py` already
-does for generation would be the right follow-up, not a repeat of this
-manual five.
 
 **Licensing**: these presets only reference the bundled LMMS sample library,
 which is GPL-2.0-or-later, not MIT — see `data/plugins/bloom/README.md` and
