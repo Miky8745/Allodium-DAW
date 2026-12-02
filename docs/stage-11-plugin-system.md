@@ -352,3 +352,37 @@ load "Saw Lead" or "Analog Pad," and hold a long Piano-Roll note across the
 sample's own loop point to hear the envelope-duration fix actually matter,
 plus a pass over the new Effects section (pitch shift/delay/reverb/limiter)
 and the filter envelope sweep on a bright preset like "Angry Saw Lead."
+
+## Follow-up: "Soft Piano" sounded clipped, got a real long piano sample instead of a hack
+
+A later session tried to fix `piano01.ogg` being too short for "Soft
+Piano"'s own envelope (the `sampled_decay`/one-shot gap noted above) by
+making `region_loop_range` loop a one-shot region's last 150ms once a held
+note outlasted it. Reverted — that's a blind splice-point loop (no attempt
+to find a clean cycle in the waveform), audible as clipping/buzzing, and it
+doesn't address the actual problem (the sample being too short), just hides
+it worse.
+
+The real fix was content, not engine code: `voice.rs`'s `region_loop_range`
+is back to its pre-hack state (`None` for a one-shot region with no loop
+points — Stage 11's original "ring to the sample's own natural end," no
+special case). "Soft Piano" now uses 66 real per-note recordings (2
+velocity layers each) from the FreePats project's CC0 "Upright Piano KW"
+sound bank instead of the two LMMS samples — long enough per note (2-9s)
+that the preset's ~1.75s envelope decays naturally within the recording,
+same as a real piano. Low notes keep the bank's own hand-picked
+`loop_start`/`loop_end` for indefinite sustain on a held note; everything
+else rings to its own end. See `data/samples/Old Samples/CREDITS.md`'s
+own entry for sourcing/license (CC0 1.0, transcoded FLAC→Ogg Vorbis,
+frame counts verified unchanged so the original loop points still line up).
+
+One candidate considered and rejected: a local `local_samples/Legacy/
+Instruments/Piano/Piano 1` folder with 88 long per-key recordings looked
+perfect, but its `.dwp` header identifies it as an Image-Line (FL Studio)
+DirectWave commercial patch (`C:\Users\Frederic\...\Image-Line\...
+\directwave\Piano 1.dwp`) — not freely licensed, so not safe to bundle.
+
+Pre-existing gap this doesn't fix: `data/samples` is still `.gitignore`d
+wholesale (noted above), so these new CC0 files — small enough to
+plausibly get the same un-ignore treatment `_samples/cowbell.wav` got —
+still only exist on disk here, not in git history.

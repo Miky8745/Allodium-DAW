@@ -1,5 +1,14 @@
-// Soft Piano — Bloom starter preset. Samples: LMMS sample library (GPL-2.0+),
-// see data/samples/CREDITS.md.
+// Soft Piano — Bloom starter preset. Keys: real Kawai upright piano
+// recordings (66 notes x 2 velocity layers), CC0 public domain, from the
+// FreePats project's "Upright Piano KW" sound bank
+// (https://freepats.zenvoid.org/Piano/acoustic-grand-piano.html#UprightKW,
+// mirrored at https://github.com/freepats/upright-piano-KW) — see
+// data/samples/CREDITS.md. Long enough per-note that this preset's own
+// envelope (below) decays naturally within each recording; no synthetic
+// sustain-loop hack needed. Low notes (<=66) use the bank's own hand-
+// picked loop points for indefinite sustain on a held note; everything
+// else rings to its own natural (recorded) end, same as a real piano's
+// higher strings actually decaying faster than its bass strings.
 <control>
 label_cc1=Brightness
 label_cc3=Attack
@@ -8,18 +17,352 @@ set_cc1=110
 set_cc3=0
 set_cc4=40
 
-// `loop_mode=one_shot`: both piano samples are shorter than this preset's
-// own decay+release tail (piano01.ogg especially, ~0.9s against a ~1.75s
-// envelope) — without it, the engine's loop-range fallback for anything
-// not explicitly one-shot wraps back to frame 0 and replays the hammer
-// strike while the note is still ringing out.
 <global>
-loop_mode=one_shot
 ampeg_attack=0.002 ampeg_decay=1.5 ampeg_sustain=55 ampeg_release=0.25
 fil_type=lpf_2p cutoff=600
 cutoff_oncc1=6000
 ampeg_attack_oncc3=1
 ampeg_release_oncc4=2
 
-<region> sample=../../../samples/Old Samples/instruments/piano02.ogg pitch_keycenter=48 lokey=0 hikey=54
-<region> sample=../../../samples/Old Samples/instruments/piano01.ogg pitch_keycenter=60 lokey=55 hikey=127
+<group>
+ hivel=80
+ loop_mode=loop_continuous
+<region>
+ lokey=21 hikey=22
+ pitch_keycenter=21
+ loop_start=244730
+ loop_end=333808
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/A0vL.ogg
+<region>
+ lokey=23 hikey=25
+ pitch_keycenter=24
+ loop_start=325127
+ loop_end=471187
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/C1vL.ogg
+<region>
+ lokey=26 hikey=28
+ pitch_keycenter=27
+ loop_start=412198
+ loop_end=566248
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/D#1vL.ogg
+<region>
+ lokey=29 hikey=31
+ pitch_keycenter=30
+ loop_start=335793
+ loop_end=486976
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/F#1vL.ogg
+<region>
+ lokey=32 hikey=34
+ pitch_keycenter=33
+ loop_start=348550
+ loop_end=524031
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/A1vL.ogg
+<region>
+ lokey=35 hikey=37
+ pitch_keycenter=36
+ loop_start=397535
+ loop_end=510386
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/C2vL.ogg
+<region>
+ lokey=38 hikey=40
+ pitch_keycenter=39
+ loop_start=425067
+ loop_end=585179
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/D#2vL.ogg
+<region>
+ lokey=41 hikey=43
+ pitch_keycenter=42
+ loop_start=327987
+ loop_end=438561
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/F#2vL.ogg
+<region>
+ lokey=44 hikey=46
+ pitch_keycenter=45
+ loop_start=240292
+ loop_end=361157
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/A2vL.ogg
+<region>
+ lokey=47 hikey=49
+ pitch_keycenter=48
+ loop_start=137735
+ loop_end=212674
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/C3vL.ogg
+<region>
+ lokey=50 hikey=52
+ pitch_keycenter=51
+ loop_start=188513
+ loop_end=255624
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/D#3vL.ogg
+<region>
+ lokey=53 hikey=55
+ pitch_keycenter=54
+ loop_start=134294
+ loop_end=213980
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/F#3vL.ogg
+<region>
+ lokey=56 hikey=58
+ pitch_keycenter=57
+ loop_start=173690
+ loop_end=283676
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/A3vL.ogg
+<region>
+ lokey=59 hikey=61
+ pitch_keycenter=60
+ loop_start=199374
+ loop_end=354248
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/C4vL.ogg
+<region>
+ lokey=62 hikey=64
+ pitch_keycenter=63
+ loop_start=111422
+ loop_end=184757
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/D#4vL.ogg
+<region>
+ lokey=65 hikey=67
+ pitch_keycenter=66
+ loop_start=151730
+ loop_end=255601
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/F#4vL.ogg
+<group>
+ hivel=80
+ loop_mode=one_shot
+<region>
+ lokey=68 hikey=70
+ pitch_keycenter=69
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/A4vL.ogg
+<region>
+ lokey=71 hikey=73
+ pitch_keycenter=72
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/C5vL.ogg
+<region>
+ lokey=74 hikey=76
+ pitch_keycenter=75
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/D#5vL.ogg
+<region>
+ lokey=77 hikey=79
+ pitch_keycenter=78
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/F#5vL.ogg
+<region>
+ lokey=80 hikey=82
+ pitch_keycenter=81
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/A5vL.ogg
+<region>
+ lokey=83 hikey=85
+ pitch_keycenter=84
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/C6vL.ogg
+<region>
+ lokey=86 hikey=88
+ pitch_keycenter=87
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/D#6vL.ogg
+<region>
+ lokey=89 hikey=91
+ pitch_keycenter=90
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/F#6vL.ogg
+<region>
+ lokey=92 hikey=94
+ pitch_keycenter=93
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/A6vL.ogg
+<region>
+ lokey=95 hikey=97
+ pitch_keycenter=96
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/C7vL.ogg
+<region>
+ lokey=98 hikey=100
+ pitch_keycenter=99
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/D#7vL.ogg
+<region>
+ lokey=101 hikey=103
+ pitch_keycenter=102
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/F#7vL.ogg
+<region>
+ lokey=104 hikey=106
+ pitch_keycenter=105
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/A7vL.ogg
+<region>
+ lokey=107 hikey=108
+ pitch_keycenter=108
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/C8vL.ogg
+<group>
+ lovel=81
+ loop_mode=loop_continuous
+<region>
+ lokey=21 hikey=22
+ pitch_keycenter=21
+ loop_start=226952
+ loop_end=310216
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/A0vH.ogg
+<region>
+ key=23
+ loop_start=238766
+ loop_end=332736
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/B0vH.ogg
+<region>
+ lokey=24 hikey=25
+ pitch_keycenter=24
+ loop_start=306378
+ loop_end=424657
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/C1vH.ogg
+<region>
+ lokey=26 hikey=28
+ pitch_keycenter=27
+ loop_start=345735
+ loop_end=461796
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/D#1vH.ogg
+<region>
+ lokey=29 hikey=31
+ pitch_keycenter=30
+ loop_start=240705
+ loop_end=351556
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/F#1vH.ogg
+<region>
+ lokey=32 hikey=33
+ pitch_keycenter=33
+ loop_start=332232
+ loop_end=442432
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/A1vH.ogg
+<region>
+ lokey=34 hikey=35
+ pitch_keycenter=35
+ loop_start=256475
+ loop_end=366932
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/B1vH.ogg
+<region>
+ lokey=36 hikey=37
+ pitch_keycenter=36
+ loop_start=256636
+ loop_end=376577
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/C2vH.ogg
+<region>
+ lokey=38 hikey=40
+ pitch_keycenter=39
+ loop_start=288169
+ loop_end=398441
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/D#2vH.ogg
+<region>
+ lokey=41 hikey=45
+ pitch_keycenter=42
+ loop_start=250236
+ loop_end=393511
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/F#2vH.ogg
+<region>
+ lokey=46 hikey=47
+ pitch_keycenter=47
+ loop_start=238940
+ loop_end=341297
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/B2vH.ogg
+<region>
+ lokey=48 hikey=49
+ pitch_keycenter=48
+ loop_start=196763
+ loop_end=307070
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/C3vH.ogg
+<region>
+ lokey=50 hikey=52
+ pitch_keycenter=51
+ loop_start=162986
+ loop_end=240314
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/D#3vH.ogg
+<region>
+ lokey=53 hikey=55
+ pitch_keycenter=54
+ loop_start=194343
+ loop_end=265634
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/F#3vH.ogg
+<region>
+ lokey=56 hikey=57
+ pitch_keycenter=57
+ loop_start=120679
+ loop_end=186801
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/A3vH.ogg
+<region>
+ lokey=58 hikey=61
+ pitch_keycenter=59
+ loop_start=163021
+ loop_end=227577
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/B3vH.ogg
+<region>
+ lokey=62 hikey=64
+ pitch_keycenter=63
+ loop_start=151896
+ loop_end=217597
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/D#4vH.ogg
+<region>
+ lokey=65 hikey=67
+ pitch_keycenter=66
+ loop_start=138527
+ loop_end=185330
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/F#4vH.ogg
+<group>
+ lovel=81
+ loop_mode=one_shot
+<region>
+ lokey=68 hikey=69
+ pitch_keycenter=69
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/A4vH.ogg
+<region>
+ lokey=70 hikey=71
+ pitch_keycenter=71
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/B4vH.ogg
+<region>
+ lokey=72 hikey=73
+ pitch_keycenter=72
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/C5vH.ogg
+<region>
+ lokey=74 hikey=76
+ pitch_keycenter=75
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/D#5vH.ogg
+<region>
+ lokey=77 hikey=79
+ pitch_keycenter=78
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/F#5vH.ogg
+<region>
+ lokey=80 hikey=81
+ pitch_keycenter=81
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/A5vH.ogg
+<region>
+ lokey=82 hikey=83
+ pitch_keycenter=83
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/B5vH.ogg
+<region>
+ lokey=84 hikey=85
+ pitch_keycenter=84
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/C6vH.ogg
+<region>
+ lokey=86 hikey=88
+ pitch_keycenter=87
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/D#6vH.ogg
+<region>
+ lokey=89 hikey=91
+ pitch_keycenter=90
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/F#6vH.ogg
+<region>
+ lokey=92 hikey=93
+ pitch_keycenter=93
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/A6vH.ogg
+<region>
+ lokey=94 hikey=95
+ pitch_keycenter=95
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/B6vH.ogg
+<region>
+ lokey=96 hikey=97
+ pitch_keycenter=96
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/C7vH.ogg
+<region>
+ lokey=98 hikey=100
+ pitch_keycenter=99
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/D#7vH.ogg
+<region>
+ lokey=101 hikey=103
+ pitch_keycenter=102
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/F#7vH.ogg
+<region>
+ lokey=104 hikey=105
+ pitch_keycenter=105
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/A7vH.ogg
+<region>
+ lokey=106 hikey=107
+ pitch_keycenter=107
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/B7vH.ogg
+<region>
+ key=108
+ sample=../../../samples/Old Samples/instruments/upright_piano_kw/C8vH.ogg
